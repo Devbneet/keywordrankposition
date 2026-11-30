@@ -34,3 +34,4 @@ Before enabling production Google Sheet writes, verify the following in Chrome u
    - Confirm `Reported browser GPS` shows Denver coordinates (`~39.7392, -104.9903`) and `Browser GPS verification` shows `GPS verified`.
    - Click **Inspect Current Page** on Page 1 (and Page 2+ if needed, up to 50 organic results).
    - Verify exact organic position & URL against **GS Location Changer** (Denver, CO), confirm **Approve & Write Sandbox Sheet** updates only the sandbox copy in the same reporting date column, and test **Skip Keyword** + dashboard reload session restoration.
+
