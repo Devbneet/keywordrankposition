@@ -68,3 +68,4 @@ Added [tests/rc5-regressions.test.mjs](file:///c:/Users/harsh/Documents/KeywordR
 ## 11. Unresolved Limitations
 
 - Live Chrome browser ranking accuracy against GS Location Changer and live Sandbox Google Sheet writes remain pending manual Chrome verification; production spreadsheet writes remain disabled.
+
