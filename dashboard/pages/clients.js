@@ -7,7 +7,7 @@ import { createClientOverviewCard } from "../components/client-card.js";
 import { confirmAction } from "../components/modal.js";
 import { createStatisticsCard } from "../components/statistics-card.js";
 import { downloadTextFile, formatShortDate, setBanner } from "../components/status-indicator.js";
-import { parseCoordinatePair } from "../../modules/location/coordinate-validator.js";
+import { getCountryPreset, parseCoordinatePair } from "../../modules/location/coordinate-validator.js";
 import { MESSAGE_TYPES } from "../../utils/messages.js";
 
 export function createClientsPage({
@@ -65,6 +65,9 @@ export function createClientsPage({
   const cliLocNameInput = document.getElementById("cli-loc-name");
   const cliLocCoordsInput = document.getElementById("cli-loc-coords");
   const cliLocStateInput = document.getElementById("cli-loc-state");
+  const cliLocCountrySelect = document.getElementById("cli-loc-country");
+  const cliLocLanguageSelect = document.getElementById("cli-loc-language");
+  const cliLocGoogleDomainSelect = document.getElementById("cli-loc-google-domain");
   const cliLocWsInput = document.getElementById("cli-loc-ws");
   const cliLocColInput = document.getElementById("cli-loc-col");
   const cliAddLocBtn = document.getElementById("btn-cli-add-loc");
@@ -436,21 +439,40 @@ export function createClientsPage({
     setBanner(clientFeedbackEl, "success", `Saved client '${res.client.clientName}'.`);
   });
 
+  cliLocCountrySelect?.addEventListener("change", () => {
+    if (!cliLocCountrySelect.value) return;
+    const p = getCountryPreset(cliLocCountrySelect.value);
+    if (cliLocLanguageSelect) cliLocLanguageSelect.value = p.defaultLanguage;
+    if (cliLocGoogleDomainSelect) cliLocGoogleDomainSelect.value = p.googleDomain;
+  });
+
   cliAddLocBtn.addEventListener("click", async () => {
     if (!activeWorkspace?.client) return;
+    const country = cliLocCountrySelect?.value || "";
+    if (!country) {
+      setBanner(clientFeedbackEl, "error", "Please select a country before adding the client location.");
+      return;
+    }
+    const preset = getCountryPreset(country);
     const parsed = parseCoordinatePair(cliLocCoordsInput.value.trim());
     const locDefs = getLocationDefaults();
     const rankDefs = getRankingDefaults();
+    const stateVal = cliLocStateInput.value.trim();
     const res = await chrome.runtime.sendMessage({
       type: MESSAGE_TYPES.CLIENT_ADD_LOCATION,
       payload: {
-        clientId: activeWorkspace.client.clientId,
-        locationName: cliLocNameInput.value,
-        stateRegion: cliLocStateInput.value,
-        latitude: parsed ? parsed.latitude : "",
-        longitude: parsed ? parsed.longitude : "",
         ...locDefs,
         ...rankDefs,
+        clientId: activeWorkspace.client.clientId,
+        locationName: cliLocNameInput.value,
+        targetCity: cliLocNameInput.value,
+        stateRegion: stateVal,
+        state: stateVal,
+        country,
+        language: cliLocLanguageSelect?.value || preset.defaultLanguage,
+        googleDomain: cliLocGoogleDomainSelect?.value || preset.googleDomain,
+        latitude: parsed ? parsed.latitude : "",
+        longitude: parsed ? parsed.longitude : "",
         worksheetName: cliLocWsInput.value,
         reportingRange: cliLocColInput.value,
       },
@@ -462,6 +484,9 @@ export function createClientsPage({
     cliLocNameInput.value = "";
     cliLocCoordsInput.value = "";
     cliLocStateInput.value = "";
+    if (cliLocCountrySelect) cliLocCountrySelect.value = "";
+    if (cliLocLanguageSelect) cliLocLanguageSelect.value = "";
+    if (cliLocGoogleDomainSelect) cliLocGoogleDomainSelect.value = "";
     cliLocWsInput.value = "";
     cliLocColInput.value = "";
     await refreshWorkspace(activeWorkspace.client.clientId, res.location.locationId);

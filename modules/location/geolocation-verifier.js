@@ -138,18 +138,30 @@ export async function verifyBrowserGeolocation({
   const checkedAt = new Date().toISOString();
 
   let evalResponse;
+  const boundedTimeoutMs = Math.max(2000, (Number(timeoutMs) || 10000) + 2500);
+  let timerId = null;
   try {
-    evalResponse = await chromeApi.debugger.sendCommand({ tabId }, "Runtime.evaluate", {
-      expression: buildGeolocationProbeExpression(timeoutMs),
-      awaitPromise: true,
-      returnByValue: true,
-    });
+    evalResponse = await Promise.race([
+      chromeApi.debugger.sendCommand({ tabId }, "Runtime.evaluate", {
+        expression: buildGeolocationProbeExpression(timeoutMs),
+        awaitPromise: true,
+        returnByValue: true,
+      }),
+      new Promise((_, reject) => {
+        timerId = setTimeout(
+          () => reject(new Error(`Browser geolocation debugger command timed out after ${boundedTimeoutMs}ms.`)),
+          boundedTimeoutMs
+        );
+      }),
+    ]);
   } catch (error) {
     const msg = error instanceof Error ? error.message : String(error);
     const detached = /detach|target closed|no tab|not attached/i.test(msg);
+    const timedOut = /timed out/i.test(msg);
     return {
       state: detached ? LOCATION_STATES.DEBUGGER_DISCONNECTED : LOCATION_STATES.VERIFICATION_FAILED,
       permissionStatus: "unknown",
+      permissionErrorCode: timedOut ? "GEOLOCATION_TIMEOUT" : detached ? "DEBUGGER_DISCONNECTED" : "VERIFICATION_FAILED",
       reportedCoords: null,
       latitudeDelta: null,
       longitudeDelta: null,
@@ -157,6 +169,8 @@ export async function verifyBrowserGeolocation({
       lastError: msg,
       limitationNote: BROWSER_GPS_LIMITATION_NOTE,
     };
+  } finally {
+    if (timerId !== null) clearTimeout(timerId);
   }
 
   if (evalResponse?.exceptionDetails) {

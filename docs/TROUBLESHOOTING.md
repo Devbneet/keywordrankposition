@@ -5,7 +5,9 @@
 - **`Site-level geolocation permission is blocked` or `PERMISSION_PROMPT_PENDING`**:
   - Open Chrome Site settings for the displayed Google origin (e.g. `https://www.google.com`), set **Location** to **Allow**, reload the tab, then click **Attach Selected Tab** / **Test Location**.
 - **Dashboard Location Inputs Show Australia After Selecting a US Client**:
-  - Fixed in `v1.0.0-rc.4`: the active client's saved location (including `State / Region`, `Language`, and `Google Domain`) is preserved on startup instead of being overwritten by previous session defaults.
+  - Fixed in `v1.0.0-rc.5`: the Client Locations form now requires explicit Country selection (never inheriting Australia from Jobs & Checks defaults), preserves `stateRegion`/`state`, and persists location updates from **Apply Location** back to the active client location record.
+- **"Assisted operation '...' is already in progress" or Stuck Session**:
+  - Fixed in `v1.0.0-rc.5`: all debugger/geolocation/storage calls have bounded timeouts, duplicate button clicks are prevented while an operation is running, and **Stop** cancels in-flight inspection/attachment operations without waiting for the operation lock (preserving completed keyword results).
 - **"Debugger failed to attach" or `Target closed`**:
   - Close Chrome DevTools on the verification tab (only one debugger client can attach to a tab at a time).
   - In Sequential Assisted Workflow, use **Refresh Tabs** -> **Attach Selected Tab** to reattach a Google Search tab cleanly, or click **Reset Location** and **Apply Location**.

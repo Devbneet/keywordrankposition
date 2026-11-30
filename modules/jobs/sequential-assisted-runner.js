@@ -123,41 +123,130 @@ export function createSequentialAssistedRunner({
     throw new Error("storageClient is required for createSequentialAssistedRunner.");
   }
 
-  let inFlightAction = false;
+  let activeOperation = null;
+  const cancelledOperationIds = new Set();
 
-  async function withActionLock(fn) {
-    if (inFlightAction) {
-      return { ok: false, error: "Another assisted workflow operation is already in progress." };
-    }
-    inFlightAction = true;
+  async function withTimeout(promise, timeoutMs, label) {
+    let timerId = null;
     try {
-      return await fn();
+      return await Promise.race([
+        Promise.resolve(promise),
+        new Promise((_, reject) => {
+          timerId = setTimeout(
+            () => reject(new Error(`${label} timed out after ${timeoutMs}ms.`)),
+            timeoutMs
+          );
+        }),
+      ]);
     } finally {
-      inFlightAction = false;
+      if (timerId !== null) clearTimeout(timerId);
+    }
+  }
+
+  function isOperationCancelled(op) {
+    return !op || op.cancelled || cancelledOperationIds.has(op.operationId) || activeOperation?.operationId !== op.operationId;
+  }
+
+  async function assertOperationStillValid(op, expectedSessionId = null) {
+    if (isOperationCancelled(op)) {
+      throw Object.assign(new Error(`Operation '${op?.type || "unknown"}' was cancelled or superseded.`), {
+        isCancelledOp: true,
+      });
+    }
+    const latest = await loadSession();
+    if (expectedSessionId && (!latest || latest.sessionId !== expectedSessionId || latest.status === ASSISTED_STATES.STOPPED)) {
+      throw Object.assign(new Error("Session was stopped or replaced while operation was in progress."), {
+        isCancelledOp: true,
+      });
+    }
+    return latest;
+  }
+
+  async function withActionLock(operationType, fn, { timeoutMs = 25000, sessionId = null } = {}) {
+    if (activeOperation) {
+      const elapsed = Date.now() - activeOperation.startedAt;
+      if (elapsed > (activeOperation.timeoutMs || 25000)) {
+        // Reclaim stale timed-out operation lock safely
+        activeOperation.cancelled = true;
+        cancelledOperationIds.add(activeOperation.operationId);
+        activeOperation = null;
+      } else {
+        return {
+          ok: false,
+          busy: true,
+          activeOperation: {
+            operationId: activeOperation.operationId,
+            type: activeOperation.type,
+            startedAt: activeOperation.startedAt,
+          },
+          error: `Assisted operation '${activeOperation.type}' is already in progress. Wait for it to finish or click Stop to cancel safely.`,
+        };
+      }
+    }
+    const op = {
+      operationId: `op_${operationType}_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+      sessionId,
+      type: operationType,
+      startedAt: Date.now(),
+      timeoutMs,
+      cancelled: false,
+    };
+    activeOperation = op;
+    try {
+      return await fn(op);
+    } catch (err) {
+      if (err?.isCancelledOp) {
+        return { ok: false, cancelled: true, error: err.message };
+      }
+      return { ok: false, error: err instanceof Error ? err.message : String(err) };
+    } finally {
+      if (activeOperation?.operationId === op.operationId) {
+        activeOperation = null;
+      }
     }
   }
 
   async function loadSession() {
-    const res = await storageClient.get(ASSISTED_STORAGE_KEY);
+    const res = await withTimeout(storageClient.get(ASSISTED_STORAGE_KEY), 8000, "Storage read");
     return res?.[ASSISTED_STORAGE_KEY] || null;
   }
 
   async function saveSession(session) {
-    const res = await storageClient.set({ [ASSISTED_STORAGE_KEY]: session });
+    const payload = {
+      ...session,
+      activeOperation: activeOperation
+        ? { operationId: activeOperation.operationId, type: activeOperation.type, startedAt: activeOperation.startedAt }
+        : null,
+    };
+    const res = await withTimeout(storageClient.set({ [ASSISTED_STORAGE_KEY]: payload }), 8000, "Storage write");
     if (res && res.ok === false) {
       return { ok: false, error: res.error || "Failed saving assisted session." };
     }
-    return { ok: true, session };
+    return { ok: true, session: payload };
   }
 
   async function getStatus() {
     const session = await loadSession();
-    if (!session) return { ok: true, session: null };
+    if (!session) return { ok: true, session: null, activeOperation: activeOperation ? { ...activeOperation } : null };
+
+    // Recover cleanly if a previous service-worker session left stale activeOperation metadata
+    let mutated = false;
+    if (!activeOperation && session.activeOperation) {
+      session.activeOperation = null;
+      if (
+        session.status === ASSISTED_STATES.AWAITING_USER_SEARCH ||
+        session.status === ASSISTED_STATES.AWAITING_TAB
+      ) {
+        session.status = ASSISTED_STATES.PAUSED;
+        session.lastError = "Previous assisted operation was interrupted by extension reload/restart. Click Resume or Stop.";
+      }
+      mutated = true;
+    }
 
     // Revalidate tracked tab existence and debugger attachment on status read / reload
     if (session.tabId !== null && session.tabId !== undefined && chromeApi?.tabs?.get) {
       try {
-        const tab = await chromeApi.tabs.get(session.tabId);
+        const tab = await withTimeout(chromeApi.tabs.get(session.tabId), 4000, "Tab lookup");
         session.tabUrl = tab?.url || session.tabUrl;
       } catch {
         session.tabId = null;
@@ -165,15 +254,23 @@ export function createSequentialAssistedRunner({
         if (session.status === ASSISTED_STATES.AWAITING_USER_SEARCH) {
           session.status = ASSISTED_STATES.PAUSED;
           session.lastError = "Tracked search tab was closed. Attach an eligible Google Search tab and click Resume.";
+          mutated = true;
         }
       }
       if (session.tabId !== null && chromeApi?.debugger?.getTargets) {
-        const targets = await chromeApi.debugger.getTargets().catch(() => []);
+        const targets = await withTimeout(chromeApi.debugger.getTargets(), 4000, "Debugger targets")
+          .catch(() => []);
         const attached = targets.some((t) => t.tabId === session.tabId && t.attached);
-        session.debuggerAttached = attached;
+        if (session.debuggerAttached !== attached) {
+          session.debuggerAttached = attached;
+          mutated = true;
+        }
       }
     }
-    return { ok: true, session };
+    if (mutated) {
+      await saveSession(session).catch(() => {});
+    }
+    return { ok: true, session, activeOperation: activeOperation ? { ...activeOperation } : null };
   }
 
   function releaseSearchLock() {
@@ -201,30 +298,32 @@ export function createSequentialAssistedRunner({
   }
 
   async function attachSearchTab({ tabId } = {}) {
-    return withActionLock(async () => {
+    return withActionLock("attachSearchTab", async (op) => {
       const session = await loadSession();
       if (!session) {
         return { ok: false, error: "Start an assisted session before attaching a search tab." };
       }
+      op.sessionId = session.sessionId;
       const numericTabId = Number(tabId);
       if (!Number.isInteger(numericTabId)) {
         return { ok: false, error: "Valid numeric tabId is required." };
       }
       let tab;
       try {
-        tab = await chromeApi.tabs.get(numericTabId);
+        tab = await withTimeout(chromeApi.tabs.get(numericTabId), 5000, "Tab lookup");
       } catch {
         return { ok: false, error: `Selected tab #${numericTabId} no longer exists.` };
       }
+      await assertOperationStillValid(op, session.sessionId);
       if (!tab?.url || !/google\.[^/]+\/search/i.test(tab.url)) {
         return { ok: false, error: "Selected tab is not a Google Search results page (/search)." };
       }
 
-      const targets = (await chromeApi.debugger?.getTargets?.().catch(() => [])) || [];
+      const targets = (await withTimeout(chromeApi.debugger?.getTargets?.(), 5000, "Debugger targets").catch(() => [])) || [];
       const alreadyAttached = targets.some((t) => t.tabId === numericTabId && t.attached);
       if (!alreadyAttached && chromeApi.debugger?.attach) {
         try {
-          await chromeApi.debugger.attach({ tabId: numericTabId }, "1.3");
+          await withTimeout(chromeApi.debugger.attach({ tabId: numericTabId }, "1.3"), 8000, "Debugger attach");
         } catch (err) {
           return {
             ok: false,
@@ -232,29 +331,41 @@ export function createSequentialAssistedRunner({
           };
         }
       }
+      await assertOperationStillValid(op, session.sessionId);
 
       try {
-        await chromeApi.debugger.sendCommand({ tabId: numericTabId }, "Emulation.setGeolocationOverride", {
-          latitude: session.locationConfig.latitude,
-          longitude: session.locationConfig.longitude,
-          accuracy: session.locationConfig.accuracy || 20,
-        });
+        await withTimeout(
+          chromeApi.debugger.sendCommand({ tabId: numericTabId }, "Emulation.setGeolocationOverride", {
+            latitude: session.locationConfig.latitude,
+            longitude: session.locationConfig.longitude,
+            accuracy: session.locationConfig.accuracy || 20,
+          }),
+          8000,
+          "Geolocation override"
+        );
       } catch (err) {
         return {
           ok: false,
           error: `Failed setting GPS override on Tab #${numericTabId}: ${err instanceof Error ? err.message : String(err)}`,
         };
       }
+      await assertOperationStillValid(op, session.sessionId);
 
-      const gpsCheck = await verifyBrowserGeolocation({
-        tabId: numericTabId,
-        expectedLatitude: session.locationConfig.latitude,
-        expectedLongitude: session.locationConfig.longitude,
-        chromeApi,
-      });
+      const gpsCheck = await withTimeout(
+        verifyBrowserGeolocation({
+          tabId: numericTabId,
+          expectedLatitude: session.locationConfig.latitude,
+          expectedLongitude: session.locationConfig.longitude,
+          chromeApi,
+        }),
+        14000,
+        "Browser GPS verification"
+      );
+      await assertOperationStillValid(op, session.sessionId);
 
       session.tabId = numericTabId;
       session.tabUrl = tab.url;
+      session.locationAppliedAt = new Date().toISOString();
       session.debuggerAttached = gpsCheck.state !== LOCATION_STATES.DEBUGGER_DISCONNECTED;
       session.browserGpsStatus = gpsCheck.state;
       session.reportedCoords = gpsCheck.reportedCoords || null;
@@ -271,7 +382,7 @@ export function createSequentialAssistedRunner({
       session.updatedAt = new Date().toISOString();
       await saveSession(session);
       return { ok: gpsCheck.state === LOCATION_STATES.GPS_VERIFIED, session, gpsCheck, error: session.lastError };
-    });
+    }, { timeoutMs: 30000 });
   }
 
   async function startSession({
@@ -283,7 +394,7 @@ export function createSequentialAssistedRunner({
     autoUpdateSheet = false,
     sheetMode = "dry-run",
   } = {}) {
-    return withActionLock(async () => {
+    return withActionLock("startSession", async () => {
       if (searchLock && searchLock.owner) {
         return { ok: false, error: `Cannot start assisted workflow while '${searchLock.owner}' is active.` };
       }
@@ -345,9 +456,17 @@ export function createSequentialAssistedRunner({
       }
 
       // Separate session preparation from live Google search verification:
-      // Reuse an existing attached tab if available, otherwise let the user attach an eligible Google Search tab.
+      // Reuse an existing attached tab ONLY if its applied location matches the selected client location.
       const locState = locationController ? await locationController.getStatus({ reverifyGps: false }) : null;
-      const hasAttachedTab = Boolean(locState?.debuggerAttached && locState?.tabId !== null && locState?.tabId !== undefined);
+      const locMatchesSelected = Boolean(
+        locState?.config &&
+        locState.config.country === location.country &&
+        Math.abs((locState.config.latitude ?? 999) - Number(location.latitude)) < 0.01 &&
+        Math.abs((locState.config.longitude ?? 999) - Number(location.longitude)) < 0.01
+      );
+      const hasAttachedTab = Boolean(
+        locMatchesSelected && locState?.debuggerAttached && locState?.tabId !== null && locState?.tabId !== undefined
+      );
 
       if (searchLock) searchLock.owner = "assisted";
 
@@ -365,9 +484,9 @@ export function createSequentialAssistedRunner({
         locationConfig: {
           locationName: location.locationName,
           targetCity: location.targetCity || location.locationName,
-          targetState: location.targetState || "",
-          country: location.country || "United States",
-          language: location.language || "en-US",
+          targetState: location.stateRegion || location.targetState || location.state || "",
+          country: location.country || "",
+          language: location.language || "",
           googleDomain: location.googleDomain || "google.com",
           latitude: Number(location.latitude),
           longitude: Number(location.longitude),
@@ -375,6 +494,7 @@ export function createSequentialAssistedRunner({
         },
         tabId: hasAttachedTab ? locState.tabId : null,
         tabUrl: hasAttachedTab ? locState.tabUrl : null,
+        locationAppliedAt: hasAttachedTab ? (locState.lastVerifiedAt || new Date().toISOString()) : null,
         debuggerAttached: hasAttachedTab,
         browserGpsStatus: hasAttachedTab ? locState.browserGpsStatus : LOCATION_STATES.NOT_CONFIGURED,
         reportedCoords: hasAttachedTab ? locState.reportedCoords : null,
@@ -455,70 +575,128 @@ export function createSequentialAssistedRunner({
     };
   }
 
-  async function approveSheetUpdate({ taskId = null, planFingerprint = null, mode = "sandbox" } = {}) {
-    return withActionLock(async () => {
-      const session = await loadSession();
-      if (!session) return { ok: false, error: "No active sequential assisted session." };
+  async function approveSheetUpdate({
+    approved = false,
+    taskId = null,
+    sessionId = null,
+    planFingerprint = null,
+    spreadsheetId = null,
+    worksheetId = null,
+    reportingDate = null,
+    mode = "dry-run",
+  } = {}) {
+    return withActionLock("approveSheetUpdate", async (op) => {
+      if (approved !== true) {
+        return { ok: false, error: "Explicit user approval (approved: true) is required." };
+      }
+      if (mode === "dry-run") {
+        return { ok: false, error: "Dry-Run Preview Only mode cannot execute spreadsheet writes." };
+      }
       if (mode === "production") {
         return { ok: false, error: "Production spreadsheet writes remain disabled until sandbox verification is signed off." };
+      }
+      if (mode !== "sandbox") {
+        return { ok: false, error: `Unsupported spreadsheet update mode '${mode}'.` };
+      }
+
+      const session = await loadSession();
+      if (!session) return { ok: false, error: "No active sequential assisted session." };
+      op.sessionId = session.sessionId;
+      if (!sessionId || sessionId !== session.sessionId) {
+        return { ok: false, error: "Approval sessionId is missing or does not match the active assisted session." };
       }
 
       const targetTask = taskId
         ? session.queue.find((t) => t.taskId === taskId)
-        : session.queue[session.currentIndex];
-      if (!targetTask || !targetTask.pendingPreview) {
-        return { ok: false, error: "No pending spreadsheet update preview found for this keyword." };
+        : null;
+      if (!taskId || !targetTask || !targetTask.pendingPreview) {
+        return { ok: false, error: "Valid taskId with a pending spreadsheet update preview is required." };
       }
-      if (planFingerprint && targetTask.pendingPreview.planFingerprint !== planFingerprint) {
-        return { ok: false, error: "Approved planFingerprint does not match the current preview." };
+      const preview = targetTask.pendingPreview;
+      if (!planFingerprint || preview.planFingerprint !== planFingerprint) {
+        return { ok: false, error: "Approval planFingerprint is missing or does not match the current preview." };
+      }
+      if (!spreadsheetId || preview.spreadsheetId !== spreadsheetId) {
+        return { ok: false, error: "Approval spreadsheetId does not match the previewed spreadsheet." };
+      }
+      if (String(worksheetId ?? "") !== String(preview.worksheetId ?? "")) {
+        return { ok: false, error: "Approval worksheetId does not match the previewed worksheet." };
+      }
+      const expectedDate = preview.reportingDate || session.reportingDate;
+      if (!reportingDate || reportingDate !== expectedDate) {
+        return { ok: false, error: `Approval reportingDate '${reportingDate || ""}' does not match preview date '${expectedDate}'.` };
       }
       if (!sheetBackupManager || !sheetUpdater) {
         return { ok: false, error: "Backup manager or sheet updater is unavailable." };
       }
 
-      const bkpRes = await sheetBackupManager.createAndVerifyBackup({
-        clientId: session.clientId,
-        spreadsheetId: targetTask.pendingPreview.spreadsheetId,
-        worksheetId: targetTask.pendingPreview.worksheetId,
-        worksheetName: targetTask.pendingPreview.worksheetName,
-        jobId: session.sessionId,
-        approvedPlanFingerprint: targetTask.pendingPreview.planFingerprint,
-        preWriteSnapshotFingerprint: targetTask.preWriteSnapshotFingerprint || null,
-      });
+      const bkpRes = await withTimeout(
+        sheetBackupManager.createAndVerifyBackup({
+          clientId: session.clientId,
+          spreadsheetId: preview.spreadsheetId,
+          worksheetId: preview.worksheetId,
+          worksheetName: preview.worksheetName,
+          jobId: session.sessionId,
+          approvedPlanFingerprint: preview.planFingerprint,
+          preWriteSnapshotFingerprint: targetTask.preWriteSnapshotFingerprint || null,
+        }),
+        20000,
+        "Spreadsheet backup"
+      );
       if (!bkpRes?.ok) {
         return { ok: false, error: `Backup failed: ${bkpRes?.error || "Unknown error"}` };
       }
 
-      const execRes = await sheetUpdater.executeApprovedUpdate({
-        clientId: session.clientId,
-        locationId: session.locationId,
-        job: { jobId: session.sessionId, clientId: session.clientId, locationId: session.locationId },
-        tasks: [targetTask],
-        approvedPreview: targetTask.pendingPreview,
-        approvalConfirmation: true,
-        backupId: bkpRes.backup.backupId,
-        reportingDate: session.reportingDate,
-        explicitHeaderLabel: session.reusedDateColumnLabel || "",
-        mode,
-        dryRun: false,
-      });
+      const execRes = await withTimeout(
+        sheetUpdater.executeApprovedUpdate({
+          clientId: session.clientId,
+          locationId: session.locationId,
+          job: { jobId: session.sessionId, clientId: session.clientId, locationId: session.locationId },
+          tasks: [targetTask],
+          approvedPreview: preview,
+          approvalConfirmation: true,
+          backupId: bkpRes.backup.backupId,
+          reportingDate: expectedDate,
+          explicitHeaderLabel: session.reusedDateColumnLabel || "",
+          mode,
+          dryRun: false,
+        }),
+        25000,
+        "Spreadsheet batch update"
+      );
 
       targetTask.sheetUpdateStatus = execRes?.ok
-        ? `Updated row ${targetTask.rowPosition} in col ${targetTask.pendingPreview.targetDateColumn}`
+        ? `Updated row ${targetTask.rowPosition} in col ${preview.targetDateColumn}`
         : `Update blocked/failed: ${execRes?.error || "Unknown error"}`;
+      if (execRes?.ok) {
+        targetTask.pendingPreview = null;
+      }
       session.sheetUpdateStatus = targetTask.sheetUpdateStatus;
       session.updatedAt = new Date().toISOString();
       await saveSession(session);
       return { ...execRes, session };
-    });
+    }, { timeoutMs: 50000 });
   }
 
-  async function inspectCurrentTabPage({ htmlOverride = null, pageUrlOverride = null, isFixtureTest = false } = {}) {
-    return withActionLock(async () => {
+  async function inspectCurrentTabPage(payload = {}) {
+    if (
+      payload &&
+      (payload.htmlOverride !== undefined && payload.htmlOverride !== null ||
+        payload.pageUrlOverride !== undefined && payload.pageUrlOverride !== null ||
+        payload.isFixtureTest === true)
+    ) {
+      return {
+        ok: false,
+        error: "Fixture/manual HTML overrides are blocked from live runtime inspection.",
+      };
+    }
+
+    return withActionLock("inspectCurrentTabPage", async (op) => {
       const session = await loadSession();
       if (!session) {
         return { ok: false, error: "No active sequential assisted session." };
       }
+      op.sessionId = session.sessionId;
       if (
         session.status === ASSISTED_STATES.PAUSED ||
         session.status === ASSISTED_STATES.CAPTCHA_PAUSED ||
@@ -547,80 +725,95 @@ export function createSequentialAssistedRunner({
       if (session.tabId === null || session.tabId === undefined) {
         return {
           ok: false,
-          error: "No search tab attached. Select an eligible Google Search tab and click 'Attach Search Tab' first.",
+          error: "No search tab attached. Select an eligible Google Search tab and click 'Attach Selected Tab' first.",
+          session,
+        };
+      }
+      if (!session.locationAppliedAt) {
+        return {
+          ok: false,
+          error: `Location override has not been applied to Tab #${session.tabId}. Click 'Attach Selected Tab' first.`,
           session,
         };
       }
 
-      // Verify tracked tab still exists & debugger is attached
+      // Stage: Verify tracked tab still exists & debugger is attached
       let liveTab;
       try {
-        liveTab = await chromeApi.tabs.get(session.tabId);
+        liveTab = await withTimeout(chromeApi.tabs.get(session.tabId), 5000, "Tab lookup");
       } catch {
+        await assertOperationStillValid(op, session.sessionId);
         session.status = ASSISTED_STATES.PAUSED;
         session.debuggerAttached = false;
-        session.lastError = `Dedicated Tab #${session.tabId} was closed. Attach a Google Search tab and click Resume.`;
+        session.lastError = `[Stage: tab_lookup] Dedicated Tab #${session.tabId} was closed. Attach a Google Search tab and click Resume.`;
         await saveSession(session);
-        return { ok: false, error: session.lastError, session };
+        return { ok: false, failedStage: "tab_lookup", error: session.lastError, session };
       }
+      await assertOperationStillValid(op, session.sessionId);
 
       if (chromeApi?.debugger?.getTargets) {
-        const targets = await chromeApi.debugger.getTargets().catch(() => []);
+        const targets = await withTimeout(chromeApi.debugger.getTargets(), 5000, "Debugger targets").catch(() => []);
+        await assertOperationStillValid(op, session.sessionId);
         const attached = targets.some((t) => t.tabId === session.tabId && t.attached);
         if (!attached) {
           session.status = ASSISTED_STATES.PAUSED;
           session.debuggerAttached = false;
           session.browserGpsStatus = LOCATION_STATES.DEBUGGER_DISCONNECTED;
-          session.lastError = `Debugger disconnected from Tab #${session.tabId}. Re-attach the tab and click Resume.`;
+          session.lastError = `[Stage: debugger_check] Debugger disconnected from Tab #${session.tabId}. Re-attach the tab and click Resume.`;
           await saveSession(session);
-          return { ok: false, error: session.lastError, session };
+          return { ok: false, failedStage: "debugger_check", error: session.lastError, session };
         }
       }
 
-      // Live browser GPS verification on the tracked tab
-      const gpsCheck = await verifyBrowserGeolocation({
-        tabId: session.tabId,
-        expectedLatitude: session.locationConfig.latitude,
-        expectedLongitude: session.locationConfig.longitude,
-        chromeApi,
-      });
+      // Stage: Live browser GPS verification on the tracked tab
+      const gpsCheck = await withTimeout(
+        verifyBrowserGeolocation({
+          tabId: session.tabId,
+          expectedLatitude: session.locationConfig.latitude,
+          expectedLongitude: session.locationConfig.longitude,
+          chromeApi,
+        }),
+        14000,
+        "Browser GPS verification"
+      );
+      await assertOperationStillValid(op, session.sessionId);
+
       session.browserGpsStatus = gpsCheck.state;
       session.reportedCoords = gpsCheck.reportedCoords || null;
       if (gpsCheck.state !== LOCATION_STATES.GPS_VERIFIED) {
         session.status = ASSISTED_STATES.PAUSED;
-        session.lastError = gpsCheck.lastError || `Browser GPS check returned '${gpsCheck.state}'.`;
+        session.lastError = `[Stage: gps_verification] ${gpsCheck.lastError || `Browser GPS check returned '${gpsCheck.state}'.`}`;
         session.locationStatusLabel = session.lastError;
         await saveSession(session);
-        return { ok: false, error: session.lastError, gpsCheck, session };
+        return { ok: false, failedStage: "gps_verification", error: session.lastError, gpsCheck, session };
       }
 
-      let pageHtml = htmlOverride;
-      let pageUrl = pageUrlOverride || liveTab?.url || "";
-      if (typeof pageHtml !== "string") {
-        try {
-          const evalRes = await chromeApi.debugger.sendCommand({ tabId: session.tabId }, "Runtime.evaluate", {
+      // Stage: Read existing permitted search page DOM
+      let pageHtml = "";
+      let pageUrl = liveTab?.url || "";
+      try {
+        const evalRes = await withTimeout(
+          chromeApi.debugger.sendCommand({ tabId: session.tabId }, "Runtime.evaluate", {
             expression: `({ html: document.documentElement ? document.documentElement.outerHTML : "", pageUrl: window.location.href })`,
             returnByValue: true,
-          });
-          pageHtml = evalRes?.result?.value?.html || "";
-          pageUrl = evalRes?.result?.value?.pageUrl || pageUrl;
-        } catch (err) {
-          session.status = ASSISTED_STATES.PAUSED;
-          session.debuggerAttached = false;
-          session.lastError = `Failed reading Tab #${session.tabId}: ${err instanceof Error ? err.message : String(err)}`;
-          await saveSession(session);
-          return { ok: false, error: session.lastError, session };
-        }
-      } else if (!isFixtureTest) {
-        // Reject manually supplied HTML through the live verification pathway
-        return {
-          ok: false,
-          error: "Manually supplied HTML cannot be used in live verification mode.",
-          session,
-        };
+          }),
+          10000,
+          "SERP DOM evaluation"
+        );
+        await assertOperationStillValid(op, session.sessionId);
+        pageHtml = evalRes?.result?.value?.html || "";
+        pageUrl = evalRes?.result?.value?.pageUrl || pageUrl;
+      } catch (err) {
+        if (err?.isCancelledOp) throw err;
+        await assertOperationStillValid(op, session.sessionId);
+        session.status = ASSISTED_STATES.PAUSED;
+        session.debuggerAttached = false;
+        session.lastError = `[Stage: read_page] Failed reading Tab #${session.tabId}: ${err instanceof Error ? err.message : String(err)}`;
+        await saveSession(session);
+        return { ok: false, failedStage: "read_page", error: session.lastError, session };
       }
 
-      // Verify Google search URL, domain, query identity, and pagination sequence
+      // Stage: Verify Google search URL, domain, query identity, and pagination sequence
       const pageIdCheck = validateGoogleSearchPageIdentity({
         pageUrl,
         expectedGoogleDomain: session.locationConfig.googleDomain,
@@ -632,23 +825,23 @@ export function createSequentialAssistedRunner({
       if (!pageIdCheck.ok) {
         if (pageIdCheck.blocked) {
           session.status = ASSISTED_STATES.CAPTCHA_PAUSED;
-          session.lastError = pageIdCheck.error;
+          session.lastError = `[Stage: page_identity] ${pageIdCheck.error}`;
           await saveSession(session);
-          return { ok: false, captchaPaused: true, error: pageIdCheck.error, session };
+          return { ok: false, failedStage: "page_identity", captchaPaused: true, error: session.lastError, session };
         }
-        session.lastError = pageIdCheck.error;
+        session.lastError = `[Stage: page_identity] ${pageIdCheck.error}`;
         await saveSession(session);
-        return { ok: false, error: pageIdCheck.error, session };
+        return { ok: false, failedStage: "page_identity", error: session.lastError, session };
       }
 
       const parsed = parseGoogleSerpHtml({ html: pageHtml, pageUrl });
       if (parsed.blocked) {
         session.status = ASSISTED_STATES.CAPTCHA_PAUSED;
-        session.lastError = parsed.blockReason || "CAPTCHA or unusual traffic detected.";
+        session.lastError = `[Stage: captcha_check] ${parsed.blockReason || "CAPTCHA or unusual traffic detected."}`;
         session.manualInstruction =
           "Google displayed a CAPTCHA or traffic warning. No automatic retry will run. Preserve completed results; resolve access manually before resuming.";
         await saveSession(session);
-        return { ok: false, captchaPaused: true, error: session.lastError, session };
+        return { ok: false, failedStage: "captcha_check", captchaPaused: true, error: session.lastError, session };
       }
 
       const googleFooter = inspectGoogleSearchHtml({
@@ -660,10 +853,10 @@ export function createSequentialAssistedRunner({
       });
       if (googleFooter.status !== GOOGLE_LOCATION_STATUSES.MATCHED || !googleFooter.strictRankingEligible) {
         session.status = ASSISTED_STATES.PAUSED;
-        session.lastError = googleFooter.error || googleFooter.warning || "Google location mismatch/unavailable on search page.";
+        session.lastError = `[Stage: google_location] ${googleFooter.error || googleFooter.warning || "Google location mismatch/unavailable on search page."}`;
         session.locationStatusLabel = `${googleFooter.status}: ${session.lastError}`;
         await saveSession(session);
-        return { ok: false, error: session.lastError, session };
+        return { ok: false, failedStage: "google_location", error: session.lastError, session };
       }
 
       session.locationStatusLabel = `GPS verified / ${googleFooter.detectedLocation} (${googleFooter.locationSourceType})`;
@@ -674,6 +867,7 @@ export function createSequentialAssistedRunner({
           gpsCheck,
           googleFooterCheck: googleFooter,
         });
+        await assertOperationStillValid(op, session.sessionId);
       }
 
       session.seenStartOffsets = [...(session.seenStartOffsets || []), pageIdCheck.startOffset];
@@ -716,25 +910,36 @@ export function createSequentialAssistedRunner({
 
         // Strict persistence validation before marking keyword completed
         if (clientStorage?.saveResultsBatch) {
-          const sr = await clientStorage.saveResultsBatch([{ ...resultRec, recordKey: resultRec.resultId }]);
+          const sr = await withTimeout(
+            clientStorage.saveResultsBatch([{ ...resultRec, recordKey: resultRec.resultId }]),
+            8000,
+            "Client results save"
+          );
+          await assertOperationStillValid(op, session.sessionId);
           if (!sr?.ok) {
             session.status = ASSISTED_STATES.RECOVERY_REQUIRED;
-            session.lastError = sr?.error || "Failed saving keyword result to clientStorage.";
+            session.lastError = `[Stage: persist_results] ${sr?.error || "Failed saving keyword result to clientStorage."}`;
             await saveSession(session);
-            return { ok: false, persistenceFailed: true, error: session.lastError, session };
+            return { ok: false, failedStage: "persist_results", persistenceFailed: true, error: session.lastError, session };
           }
         }
         if (historyStorage?.saveRankingHistoryBatch) {
-          const hr = await historyStorage.saveRankingHistoryBatch([resultRec]);
+          const hr = await withTimeout(
+            historyStorage.saveRankingHistoryBatch([resultRec]),
+            8000,
+            "History results save"
+          );
+          await assertOperationStillValid(op, session.sessionId);
           if (!hr?.ok) {
             session.status = ASSISTED_STATES.RECOVERY_REQUIRED;
-            session.lastError = hr?.error || "Failed saving keyword result to historyStorage.";
+            session.lastError = `[Stage: persist_history] ${hr?.error || "Failed saving keyword result to historyStorage."}`;
             await saveSession(session);
-            return { ok: false, persistenceFailed: true, error: session.lastError, session };
+            return { ok: false, failedStage: "persist_history", persistenceFailed: true, error: session.lastError, session };
           }
         }
 
         const sheetRes = await prepareSheetPreviewForTask(session, currentTask);
+        await assertOperationStillValid(op, session.sessionId);
         currentTask.sheetUpdateStatus = sheetRes.status;
         session.sheetUpdateStatus = sheetRes.status;
         session.currentPosition = currentTask.position;
@@ -758,11 +963,11 @@ export function createSequentialAssistedRunner({
       session.updatedAt = new Date().toISOString();
       await saveSession(session);
       return { ok: true, keywordFinished: false, session };
-    });
+    }, { timeoutMs: 35000 });
   }
 
   async function skipKeyword() {
-    return withActionLock(async () => {
+    return withActionLock("skipKeyword", async () => {
       const session = await loadSession();
       if (!session) return { ok: false, error: "No active sequential assisted session." };
       const cur = session.queue[session.currentIndex];
@@ -785,7 +990,7 @@ export function createSequentialAssistedRunner({
   }
 
   async function nextKeyword() {
-    return withActionLock(async () => {
+    return withActionLock("nextKeyword", async () => {
       const session = await loadSession();
       if (!session) return { ok: false, error: "No active sequential assisted session." };
       if (session.status === ASSISTED_STATES.RECOVERY_REQUIRED) {
@@ -829,7 +1034,7 @@ export function createSequentialAssistedRunner({
   }
 
   async function pauseSession() {
-    return withActionLock(async () => {
+    return withActionLock("pauseSession", async () => {
       const session = await loadSession();
       if (!session) return { ok: false, error: "No active sequential assisted session." };
       if (session.status === ASSISTED_STATES.CAPTCHA_PAUSED) {
@@ -843,20 +1048,26 @@ export function createSequentialAssistedRunner({
   }
 
   async function resumeSession() {
-    return withActionLock(async () => {
+    return withActionLock("resumeSession", async (op) => {
       const session = await loadSession();
       if (!session) return { ok: false, error: "No active sequential assisted session." };
+      op.sessionId = session.sessionId;
       if (session.tabId === null || session.tabId === undefined) {
         session.status = ASSISTED_STATES.AWAITING_TAB;
         await saveSession(session);
         return { ok: false, error: "Attach an eligible Google Search tab before resuming.", session };
       }
-      const gpsCheck = await verifyBrowserGeolocation({
-        tabId: session.tabId,
-        expectedLatitude: session.locationConfig.latitude,
-        expectedLongitude: session.locationConfig.longitude,
-        chromeApi,
-      });
+      const gpsCheck = await withTimeout(
+        verifyBrowserGeolocation({
+          tabId: session.tabId,
+          expectedLatitude: session.locationConfig.latitude,
+          expectedLongitude: session.locationConfig.longitude,
+          chromeApi,
+        }),
+        14000,
+        "Browser GPS verification"
+      );
+      await assertOperationStillValid(op, session.sessionId);
       if (gpsCheck.state !== LOCATION_STATES.GPS_VERIFIED) {
         return { ok: false, error: gpsCheck.lastError || `GPS check returned '${gpsCheck.state}'.`, session };
       }
@@ -869,19 +1080,51 @@ export function createSequentialAssistedRunner({
       session.updatedAt = new Date().toISOString();
       await saveSession(session);
       return { ok: true, session };
-    });
+    }, { timeoutMs: 20000 });
   }
 
+  // Lock-free safe cancellation & recovery so Stop always works even when an operation is stuck
   async function stopSession() {
-    return withActionLock(async () => {
-      const session = await loadSession();
-      if (!session) return { ok: true, session: null };
-      session.status = ASSISTED_STATES.STOPPED;
-      session.updatedAt = new Date().toISOString();
+    if (activeOperation && activeOperation.type === "approveSheetUpdate") {
+      activeOperation.cancelled = true;
+      return {
+        ok: false,
+        busy: true,
+        error: "A spreadsheet write is currently in progress. Stop will complete after the write finishes to prevent spreadsheet corruption.",
+      };
+    }
+
+    const cancelledInFlight = Boolean(activeOperation);
+    if (activeOperation) {
+      activeOperation.cancelled = true;
+      cancelledOperationIds.add(activeOperation.operationId);
+      activeOperation = null;
+    }
+
+    const session = await loadSession().catch(() => null);
+    if (!session) {
       releaseSearchLock();
-      await saveSession(session);
-      return { ok: true, session };
-    });
+      return { ok: true, cancelledInFlight, session: null };
+    }
+
+    if (session.tabId !== null && session.tabId !== undefined && chromeApi?.debugger?.detach) {
+      await withTimeout(
+        chromeApi.debugger.detach({ tabId: session.tabId }).catch(() => {}),
+        3000,
+        "Debugger detach"
+      ).catch(() => {});
+    }
+
+    session.status = ASSISTED_STATES.STOPPED;
+    session.debuggerAttached = false;
+    session.activeOperation = null;
+    session.cancellationRequestedAt = new Date().toISOString();
+    session.lastError = null;
+    session.manualInstruction = "Session stopped safely. Completed results were preserved. Click 'Start Assisted' to start a new session.";
+    session.updatedAt = new Date().toISOString();
+    releaseSearchLock();
+    await saveSession(session).catch(() => {});
+    return { ok: true, cancelledInFlight, session };
   }
 
   return {

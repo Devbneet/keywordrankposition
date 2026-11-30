@@ -746,7 +746,7 @@ test("RC3 follow-up integration: service-worker sandbox registration, ranking-ca
   const regRes = await handleRuntimeMessage(
     {
       type: MESSAGE_TYPES.SHEETS_REGISTER_SANDBOX,
-      payload: { spreadsheetId: "1SandboxSheetIdForTesting12345", label: "Copied Client Sheet" },
+      payload: { spreadsheetId: "1SandboxSheetIdForTesting12345", label: "Copied Client Sheet", ownerConfirmed: true },
     },
     null,
     mockChrome

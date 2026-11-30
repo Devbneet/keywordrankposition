@@ -445,8 +445,17 @@ export async function handleRuntimeMessage(message, _sender, chromeApi = globalT
     case MESSAGE_TYPES.ASSISTED_ATTACH_TAB:
       return sequentialAssistedRunner.attachSearchTab(message.payload || {});
 
-    case MESSAGE_TYPES.ASSISTED_INSPECT_PAGE:
-      return sequentialAssistedRunner.inspectCurrentTabPage(message.payload || {});
+    case MESSAGE_TYPES.ASSISTED_INSPECT_PAGE: {
+      const p = message.payload || {};
+      if (
+        (p.htmlOverride !== undefined && p.htmlOverride !== null) ||
+        (p.pageUrlOverride !== undefined && p.pageUrlOverride !== null) ||
+        p.isFixtureTest === true
+      ) {
+        return { ok: false, error: "Fixture/manual HTML overrides are not permitted in runtime assisted inspection." };
+      }
+      return sequentialAssistedRunner.inspectCurrentTabPage();
+    }
 
     case MESSAGE_TYPES.ASSISTED_NEXT_KEYWORD:
       return sequentialAssistedRunner.nextKeyword();
@@ -777,6 +786,12 @@ export async function handleRuntimeMessage(message, _sender, chromeApi = globalT
 
     case MESSAGE_TYPES.SHEETS_REGISTER_SANDBOX: {
       const p = message.payload || {};
+      if (p.ownerConfirmed !== true) {
+        return {
+          ok: false,
+          error: "Explicit owner confirmation (ownerConfirmed: true) is required to register a sandbox spreadsheet.",
+        };
+      }
       const sid = String(p.spreadsheetId || "").trim();
       if (!sid || !/^[a-zA-Z0-9-_]{10,}$/.test(sid)) {
         return { ok: false, error: "Valid Google Spreadsheet ID is required to register a sandbox sheet." };

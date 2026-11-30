@@ -1,4 +1,4 @@
-# Known Limitations — Digital Minds Rank Tracker (`v1.0.0-rc.4`)
+# Known Limitations — Digital Minds Rank Tracker (`v1.0.0-rc.5`)
 
 1. **Chrome & Computer Must Be Active for Schedules**:
    - Manifest V3 `chrome.alarms` only fire while Google Chrome is running and the workstation is awake. Missed runs are detected on startup and handled via the configured missed-run policy.

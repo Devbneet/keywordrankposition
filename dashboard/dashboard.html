@@ -42,7 +42,7 @@
         <header class="saas-topbar">
           <div>
             <strong style="font-size: 16px;">Digital Minds Rank Tracker</strong>
-            <span id="dash-phase-chip" class="phase-chip" style="margin-left: 8px;">v1.0.0-rc.4 — Agency Rank Tracker</span>
+            <span id="dash-phase-chip" class="phase-chip" style="margin-left: 8px;">v1.0.0-rc.5 — Agency Rank Tracker</span>
           </div>
           <div class="topbar-controls">
             <select id="topbar-client-select" class="topbar-client-select" aria-label="Quick client switcher">
@@ -223,7 +223,36 @@
                       <input id="cli-loc-coords" class="inline-input" type="text" placeholder="-33.8688, 151.2093" />
                     </div>
                     <div class="form-grid-3" style="margin-top: 6px;">
-                      <input id="cli-loc-state" class="inline-input" type="text" placeholder="State/Region (NSW)" />
+                      <input id="cli-loc-state" class="inline-input" type="text" placeholder="State/Region (e.g. Colorado)" />
+                      <select id="cli-loc-country" class="inline-input">
+                        <option value="" selected>Select Country...</option>
+                        <option value="United States">United States</option>
+                        <option value="Australia">Australia</option>
+                        <option value="United Kingdom">United Kingdom</option>
+                        <option value="Canada">Canada</option>
+                        <option value="India">India</option>
+                        <option value="New Zealand">New Zealand</option>
+                      </select>
+                      <select id="cli-loc-language" class="inline-input">
+                        <option value="">Language (auto from country)</option>
+                        <option value="en-US">en-US</option>
+                        <option value="en-AU">en-AU</option>
+                        <option value="en-GB">en-GB</option>
+                        <option value="en-CA">en-CA</option>
+                        <option value="en-IN">en-IN</option>
+                        <option value="en-NZ">en-NZ</option>
+                      </select>
+                    </div>
+                    <div class="form-grid-3" style="margin-top: 6px;">
+                      <select id="cli-loc-google-domain" class="inline-input">
+                        <option value="">Google Domain (auto from country)</option>
+                        <option value="google.com">google.com</option>
+                        <option value="google.com.au">google.com.au</option>
+                        <option value="google.co.uk">google.co.uk</option>
+                        <option value="google.ca">google.ca</option>
+                        <option value="google.co.in">google.co.in</option>
+                        <option value="google.co.nz">google.co.nz</option>
+                      </select>
                       <input id="cli-loc-ws" class="inline-input" type="text" placeholder="Worksheet (optional)" />
                       <input id="cli-loc-col" class="inline-input" type="text" placeholder="Date col (e.g. H)" />
                     </div>
@@ -579,7 +608,7 @@
               <div class="card-header">
                 <div>
                   <h2>Location &amp; Google Search Verification</h2>
-                  <p class="muted">Configure &amp; verify GPS + Google location on dedicated Chrome tab.</p>
+                  <p class="muted">Configure &amp; verify GPS + Google location on dedicated Chrome tab. <strong id="loc-owner-label">Source: Standalone Verification</strong></p>
                 </div>
                 <span id="loc-state-pill" class="pill pill-neutral">Not configured</span>
               </div>
@@ -726,6 +755,7 @@
                   <div class="summary-chip"><span class="summary-label">Ranking URL</span><span id="ast-rank-url" class="summary-val">-</span></div>
                   <div class="summary-chip"><span class="summary-label">Location Status</span><span id="ast-loc-status" class="summary-val">-</span></div>
                   <div class="summary-chip"><span class="summary-label">Attached Tab / Debugger</span><span id="ast-tab-info" class="summary-val">No tab attached</span></div>
+                  <div class="summary-chip"><span class="summary-label">Current Operation</span><span id="ast-operation-status" class="summary-val">Idle</span></div>
                   <div class="summary-chip"><span class="summary-label">Search Access / Gate</span><span id="ast-restriction-status" class="summary-val">Normal</span></div>
                   <div class="summary-chip"><span class="summary-label">Google Sheets</span><span id="ast-sheet-status" class="summary-val">-</span></div>
                   <div class="summary-chip"><span class="summary-label">Sheet Update Preview</span><span id="ast-preview-status" class="summary-val">None</span></div>

@@ -71,6 +71,7 @@ const verifyGoogleBtn = document.getElementById("btn-verify-google-location");
 const openGoogleBtn = document.getElementById("btn-open-google-search");
 
 const locStatePillEl = document.getElementById("loc-state-pill");
+const locOwnerLabelEl = document.getElementById("loc-owner-label");
 const statusTargetLocationEl = document.getElementById("status-target-location");
 const statusConfiguredCoordsEl = document.getElementById("status-configured-coords");
 const statusReportedCoordsEl = document.getElementById("status-reported-coords");
@@ -187,6 +188,7 @@ const astRankPosEl = document.getElementById("ast-rank-pos");
 const astRankUrlEl = document.getElementById("ast-rank-url");
 const astLocStatusEl = document.getElementById("ast-loc-status");
 const astTabInfoEl = document.getElementById("ast-tab-info");
+const astOperationStatusEl = document.getElementById("ast-operation-status");
 const astRestrictionStatusEl = document.getElementById("ast-restriction-status");
 const astSheetStatusEl = document.getElementById("ast-sheet-status");
 const astPreviewStatusEl = document.getElementById("ast-preview-status");
@@ -283,6 +285,8 @@ const sheetsRegisterSandboxBtn = document.getElementById("btn-sheets-register-sa
 const sheetsSandboxListEl = document.getElementById("sheets-sandbox-list");
 
 let latestLocationState = null;
+let latestAssistedSession = null;
+let assistedInFlightOp = null;
 let latestRankingState = null;
 let latestBulkState = { job: null, tasks: [], isBusy: false };
 let bulkPollTimer = null;
@@ -310,18 +314,29 @@ function getDashboardStorage() {
 }
 
 function renderSharedContextSummaries() {
-  const cfg = latestLocationState?.config;
+  const wsLoc = clientsPage?.getActiveWorkspace?.()?.selectedLocation || null;
+  const astLoc = latestAssistedSession && latestAssistedSession.status !== "Stopped"
+    ? latestAssistedSession.locationConfig
+    : null;
+  const cfg = latestLocationState?.config || astLoc || (wsLoc ? {
+    locationName: wsLoc.locationName,
+    targetCity: wsLoc.targetCity || wsLoc.locationName,
+    country: wsLoc.country,
+    language: wsLoc.language,
+    latitude: wsLoc.latitude,
+    longitude: wsLoc.longitude,
+  } : null);
   const domainVal = rankDomainInput.value.trim() || "-";
   const depthVal = rankDepthSelect.value;
   if (cfg) {
     const locTitle = [cfg.locationName, cfg.targetCity].filter(Boolean).join(" / ") || "Configured";
     rankCtxLocationEl.textContent = locTitle;
     rankCtxCoordsEl.textContent = `${cfg.latitude}, ${cfg.longitude}`;
-    rankCtxLocaleEl.textContent = `${cfg.country} (${cfg.language})`;
+    rankCtxLocaleEl.textContent = `${cfg.country || "-"} (${cfg.language || "-"})`;
     accCtxLocationEl.textContent = `${locTitle} (${cfg.latitude}, ${cfg.longitude})`;
-    accCtxLocaleEl.textContent = `${cfg.country} (${cfg.language})`;
+    accCtxLocaleEl.textContent = `${cfg.country || "-"} (${cfg.language || "-"})`;
     bulkCtxLocationEl.textContent = `${locTitle} (${cfg.latitude}, ${cfg.longitude})`;
-    bulkCtxLocaleEl.textContent = `${cfg.country} (${cfg.language})`;
+    bulkCtxLocaleEl.textContent = `${cfg.country || "-"} (${cfg.language || "-"})`;
   } else {
     rankCtxLocationEl.textContent = "Not configured";
     rankCtxCoordsEl.textContent = "-";
@@ -342,23 +357,55 @@ function renderSharedContextSummaries() {
 
 function renderLocationState(state, { populateInputs = false } = {}) {
   latestLocationState = state;
-  if (populateInputs && state?.config) {
-    locNameInput.value = state.config.locationName || "";
-    locCityInput.value = state.config.targetCity || "";
-    if (locStateInput) locStateInput.value = state.config.state || "";
-    locLatInput.value = state.config.latitude ?? "";
-    locLngInput.value = state.config.longitude ?? "";
-    locAccuracyInput.value = state.config.accuracy ?? 20;
-    if (state.config.country) locCountrySelect.value = state.config.country;
-    if (state.config.language) locLanguageSelect.value = state.config.language;
-    if (state.config.googleDomain) locGoogleDomainSelect.value = state.config.googleDomain;
-    if (state.config.testPageUrl) locTestUrlInput.value = state.config.testPageUrl;
+  const ws = clientsPage?.getActiveWorkspace?.() || null;
+  const ast = latestAssistedSession && latestAssistedSession.status !== "Stopped" ? latestAssistedSession : null;
+  const effectiveConfig = state?.config || ast?.locationConfig || (ws?.selectedLocation ? {
+    locationName: ws.selectedLocation.locationName,
+    targetCity: ws.selectedLocation.targetCity || ws.selectedLocation.locationName,
+    state: ws.selectedLocation.stateRegion || ws.selectedLocation.state || "",
+    latitude: ws.selectedLocation.latitude,
+    longitude: ws.selectedLocation.longitude,
+    accuracy: ws.selectedLocation.accuracy ?? 20,
+    country: ws.selectedLocation.country,
+    language: ws.selectedLocation.language,
+    googleDomain: ws.selectedLocation.googleDomain,
+  } : null);
+  const effectiveReportedCoords = state?.reportedCoords || ast?.reportedCoords || null;
+  const effectiveBrowserGpsStatus = state?.reportedCoords
+    ? state?.browserGpsStatus
+    : ast?.reportedCoords
+      ? ast?.browserGpsStatus
+      : state?.browserGpsStatus;
+  const effectiveTabId = state?.tabId ?? ast?.tabId ?? null;
+  const effectiveLastVerified = state?.lastVerifiedAt || ast?.locationAppliedAt || null;
+
+  if (locOwnerLabelEl) {
+    locOwnerLabelEl.textContent = state?.tabId !== null && state?.tabId !== undefined
+      ? `Source: Standalone Verification (Tab #${state.tabId})`
+      : ast?.tabId !== null && ast?.tabId !== undefined
+        ? `Source: Sequential Assisted Workflow (Tab #${ast.tabId})`
+        : ws?.client
+          ? `Source: Client '${ws.client.clientName}'`
+          : "Source: Standalone Verification";
+  }
+
+  if (populateInputs && effectiveConfig) {
+    locNameInput.value = effectiveConfig.locationName || "";
+    locCityInput.value = effectiveConfig.targetCity || "";
+    if (locStateInput) locStateInput.value = effectiveConfig.state || effectiveConfig.stateRegion || effectiveConfig.targetState || "";
+    locLatInput.value = effectiveConfig.latitude ?? "";
+    locLngInput.value = effectiveConfig.longitude ?? "";
+    locAccuracyInput.value = effectiveConfig.accuracy ?? 20;
+    if (effectiveConfig.country) locCountrySelect.value = effectiveConfig.country;
+    if (effectiveConfig.language) locLanguageSelect.value = effectiveConfig.language;
+    if (effectiveConfig.googleDomain) locGoogleDomainSelect.value = effectiveConfig.googleDomain;
+    if (effectiveConfig.testPageUrl) locTestUrlInput.value = effectiveConfig.testPageUrl;
   }
   const hasReportedCoords =
-    state?.reportedCoords &&
-    Number.isFinite(Number(state.reportedCoords.latitude)) &&
-    Number.isFinite(Number(state.reportedCoords.longitude));
-  let s = state?.state || LOCATION_STATES.NOT_CONFIGURED;
+    effectiveReportedCoords &&
+    Number.isFinite(Number(effectiveReportedCoords.latitude)) &&
+    Number.isFinite(Number(effectiveReportedCoords.longitude));
+  let s = state?.state || (hasReportedCoords ? effectiveBrowserGpsStatus : LOCATION_STATES.NOT_CONFIGURED);
   if (s === LOCATION_STATES.GPS_VERIFIED && !hasReportedCoords) {
     s = LOCATION_STATES.GPS_APPLIED;
   }
@@ -373,26 +420,26 @@ function renderLocationState(state, { populateInputs = false } = {}) {
           : "error",
     s
   );
-  statusTargetLocationEl.textContent = state?.config
-    ? `${[state.config.locationName, state.config.targetCity, state.config.state].filter(Boolean).join(" / ")} · ${state.config.country} (${state.config.googleDomain})`
+  statusTargetLocationEl.textContent = effectiveConfig
+    ? `${[effectiveConfig.locationName, effectiveConfig.targetCity, effectiveConfig.state || effectiveConfig.targetState].filter(Boolean).join(" / ")} · ${effectiveConfig.country} (${effectiveConfig.googleDomain})`
     : "Not configured";
-  statusConfiguredCoordsEl.textContent = state?.config
-    ? `${state.config.latitude}, ${state.config.longitude} (±${state.config.accuracy}m)`
+  statusConfiguredCoordsEl.textContent = effectiveConfig
+    ? `${effectiveConfig.latitude}, ${effectiveConfig.longitude} (±${effectiveConfig.accuracy}m)`
     : "Not configured";
   statusReportedCoordsEl.textContent = hasReportedCoords
-    ? `${state.reportedCoords.latitude}, ${state.reportedCoords.longitude} (±${state.reportedCoords.accuracy}m)`
+    ? `${effectiveReportedCoords.latitude}, ${effectiveReportedCoords.longitude} (±${effectiveReportedCoords.accuracy}m)`
     : "Not tested";
   statusBrowserGpsEl.textContent = hasReportedCoords
-    ? state?.browserGpsStatus || LOCATION_STATES.GPS_VERIFIED
-    : state?.browserGpsStatus === LOCATION_STATES.GPS_VERIFIED
+    ? effectiveBrowserGpsStatus || LOCATION_STATES.GPS_VERIFIED
+    : effectiveBrowserGpsStatus === LOCATION_STATES.GPS_VERIFIED
       ? "Not verified (missing coordinates)"
-      : state?.browserGpsStatus || LOCATION_STATES.NOT_CONFIGURED;
+      : effectiveBrowserGpsStatus || LOCATION_STATES.NOT_CONFIGURED;
   statusGoogleDetectedEl.textContent = state?.googleDetectedLocation || "-";
   statusGoogleSourceEl.textContent = state?.googleLocationSource || "-";
   statusGoogleLocationEl.textContent = state?.googleLocationStatus || GOOGLE_LOCATION_STATUSES.UNVERIFIED;
-  statusTabIdEl.textContent = state?.tabId !== null && state?.tabId !== undefined ? `Tab #${state.tabId}` : "None";
-  statusLastVerifiedEl.textContent = state?.lastVerifiedAt ? new Date(state.lastVerifiedAt).toLocaleString() : "-";
-  statusErrorsWarningsEl.textContent = state?.lastError || state?.warningMessage || "None";
+  statusTabIdEl.textContent = effectiveTabId !== null && effectiveTabId !== undefined ? `Tab #${effectiveTabId}` : "None";
+  statusLastVerifiedEl.textContent = effectiveLastVerified ? new Date(effectiveLastVerified).toLocaleString() : "-";
+  statusErrorsWarningsEl.textContent = state?.lastError || state?.warningMessage || ast?.lastError || "None";
   renderSharedContextSummaries();
 }
 
@@ -509,7 +556,7 @@ function applyWorkspaceToSharedInputs(workspace) {
     const l = workspace.selectedLocation;
     locNameInput.value = l.locationName || "";
     locCityInput.value = l.targetCity || l.locationName || "";
-    if (locStateInput) locStateInput.value = l.state || "";
+    if (locStateInput) locStateInput.value = l.stateRegion || l.state || l.targetState || "";
     locLatInput.value = String(l.latitude ?? "");
     locLngInput.value = String(l.longitude ?? "");
     locAccuracyInput.value = String(l.accuracy ?? 20);
@@ -520,6 +567,7 @@ function applyWorkspaceToSharedInputs(workspace) {
     locGoogleDomainSelect.value = l.googleDomain || preset.googleDomain;
     if (l.searchDepth) rankDepthSelect.value = String(l.searchDepth);
   }
+  renderLocationState(latestLocationState, { populateInputs: false });
   renderSharedContextSummaries();
   sheetsCtxClientEl.textContent = client.sheetConfig?.spreadsheetId ? `${client.clientName} (${client.sheetConfig.worksheetName || "Tab"})` : client.clientName;
   if (client.sheetConfig?.sheetUrl) sheetsUrlInput.value = client.sheetConfig.sheetUrl;
@@ -660,7 +708,46 @@ async function sendLocationAction(type, payload) {
   if (res?.state) renderLocationState(res.state);
   setBanner(locFeedbackEl, res?.ok ? "success" : "error", res?.errors?.join(" ") || res?.error || (res?.ok ? "Location action succeeded." : "Verification incomplete."));
 }
-locationForm.addEventListener("submit", (e) => { e.preventDefault(); sendLocationAction(MESSAGE_TYPES.LOCATION_APPLY, { locationName: locNameInput.value, targetCity: locCityInput.value, state: locStateInput?.value || "", latitude: locLatInput.value, longitude: locLngInput.value, accuracy: locAccuracyInput.value, country: locCountrySelect.value, language: locLanguageSelect.value, googleDomain: locGoogleDomainSelect.value, testPageUrl: locTestUrlInput.value }); });
+locationForm.addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const payload = {
+    locationName: locNameInput.value,
+    targetCity: locCityInput.value,
+    state: locStateInput?.value || "",
+    stateRegion: locStateInput?.value || "",
+    latitude: locLatInput.value,
+    longitude: locLngInput.value,
+    accuracy: locAccuracyInput.value,
+    country: locCountrySelect.value,
+    language: locLanguageSelect.value,
+    googleDomain: locGoogleDomainSelect.value,
+    testPageUrl: locTestUrlInput.value,
+  };
+  await sendLocationAction(MESSAGE_TYPES.LOCATION_APPLY, payload);
+  const ws = clientsPage?.getActiveWorkspace?.();
+  if (ws?.client && ws?.selectedLocation) {
+    const upd = await chrome.runtime.sendMessage({
+      type: MESSAGE_TYPES.CLIENT_UPDATE_LOCATION,
+      payload: {
+        locationId: ws.selectedLocation.locationId,
+        clientId: ws.client.clientId,
+        locationName: payload.locationName,
+        targetCity: payload.targetCity,
+        stateRegion: payload.stateRegion,
+        state: payload.state,
+        country: payload.country,
+        language: payload.language,
+        googleDomain: payload.googleDomain,
+        latitude: payload.latitude,
+        longitude: payload.longitude,
+        accuracy: payload.accuracy,
+      },
+    });
+    if (upd?.ok) {
+      await clientsPage.refreshWorkspace(ws.client.clientId, ws.selectedLocation.locationId);
+    }
+  }
+});
 testLocationBtn.addEventListener("click", () => sendLocationAction(MESSAGE_TYPES.LOCATION_TEST));
 openTestTabBtn.addEventListener("click", () => sendLocationAction(MESSAGE_TYPES.LOCATION_OPEN_TEST_TAB, { testPageUrl: locTestUrlInput.value }));
 resetLocationBtn.addEventListener("click", () => sendLocationAction(MESSAGE_TYPES.LOCATION_RESET));
@@ -782,13 +869,18 @@ async function refreshAssistedTabs(selectedTabId = null) {
 
 async function refreshAssistedStatus() {
   const res = await chrome.runtime.sendMessage({ type: MESSAGE_TYPES.ASSISTED_GET_STATUS });
+  if (res?.activeOperation) {
+    assistedInFlightOp = res.activeOperation.type || "running";
+  } else {
+    assistedInFlightOp = null;
+  }
   if (res?.session) renderAssistedSession(res.session);
 }
 
 async function refreshSandboxSpreadsheets() {
   if (!sheetsSandboxListEl) return;
   const res = await chrome.runtime.sendMessage({ type: MESSAGE_TYPES.SHEETS_LIST_SANDBOX });
-  const list = res?.sandboxes || [];
+  const list = res?.sandboxSheets || res?.sandboxes || [];
   if (list.length === 0) {
     sheetsSandboxListEl.textContent = "No sandbox spreadsheets registered yet.";
     return;
@@ -796,8 +888,27 @@ async function refreshSandboxSpreadsheets() {
   sheetsSandboxListEl.textContent = `Authorized sandboxes: ${list.map((s) => `${s.label || "Sandbox"} (${s.spreadsheetId})`).join(", ")}`;
 }
 
+async function runAssistedAction(opLabel, fn) {
+  if (assistedInFlightOp) {
+    setBanner(astFeedbackEl, "warning", `Assisted operation '${assistedInFlightOp}' is currently in progress. Wait or click Stop.`);
+    return;
+  }
+  assistedInFlightOp = opLabel;
+  renderAssistedSession(latestAssistedSession);
+  try {
+    await fn();
+  } finally {
+    assistedInFlightOp = null;
+    renderAssistedSession(latestAssistedSession);
+  }
+}
+
 function renderAssistedSession(session) {
+  latestAssistedSession = session || null;
   if (!astStatusPillEl) return;
+  if (astOperationStatusEl) {
+    astOperationStatusEl.textContent = assistedInFlightOp ? `Running: ${assistedInFlightOp}...` : "Idle";
+  }
   if (!session) {
     setPill(astStatusPillEl, "neutral", "Idle");
     astCurrentKwEl.textContent = "-";
@@ -811,14 +922,16 @@ function renderAssistedSession(session) {
     astSheetStatusEl.textContent = "-";
     if (astPreviewStatusEl) astPreviewStatusEl.textContent = "None";
     astProgressCountsEl.textContent = "0 / 0";
-    astStartBtn.disabled = false;
+    astStartBtn.disabled = Boolean(assistedInFlightOp);
+    if (astAttachTabBtn) astAttachTabBtn.disabled = Boolean(assistedInFlightOp);
     astInspectBtn.disabled = true;
     astNextBtn.disabled = true;
     if (astSkipBtn) astSkipBtn.disabled = true;
     if (astApproveSheetBtn) astApproveSheetBtn.disabled = true;
     astPauseBtn.disabled = true;
     astResumeBtn.disabled = true;
-    astStopBtn.disabled = true;
+    astStopBtn.disabled = !assistedInFlightOp;
+    renderLocationState(latestLocationState, { populateInputs: false });
     return;
   }
   const st = session.status || "Idle";
@@ -826,6 +939,7 @@ function renderAssistedSession(session) {
   const isPaused = st === "Paused" || st.includes("CAPTCHA") || st === "Recovery required";
   const isReadyNext = st === "Target website found" || st === "Keyword completed";
   const isAwaiting = st === "Awaiting search / page inspection" || st === "Awaiting search tab selection";
+  const busy = Boolean(assistedInFlightOp);
 
   setPill(
     astStatusPillEl,
@@ -859,10 +973,10 @@ function renderAssistedSession(session) {
     astRestrictionStatusEl.textContent = session.restrictionStatus || "Normal";
   }
   astSheetStatusEl.textContent = session.sheetUpdateStatus || "-";
+  const pendingPreview = curTask?.pendingPreview || session.pendingSheetPreview || null;
   if (astPreviewStatusEl) {
-    const p = session.pendingSheetPreview;
-    astPreviewStatusEl.textContent = p
-      ? `${p.targetColumnLetter}: '${p.reportingDate}' (${p.status}) — Pending Approval`
+    astPreviewStatusEl.textContent = pendingPreview
+      ? `${pendingPreview.targetDateColumn || pendingPreview.targetColumnLetter || "H"}: '${pendingPreview.reportingDate}' (${pendingPreview.dateAction || pendingPreview.status || "Ready"}) — Pending Approval`
       : "None";
   }
   astProgressCountsEl.textContent = `${completedCount} / ${remainingCount}`;
@@ -870,17 +984,21 @@ function renderAssistedSession(session) {
     astTabSelect.value = String(session.tabId);
   }
 
-  astStartBtn.disabled = !isFinished && st !== "Idle";
-  astInspectBtn.disabled = !isAwaiting || !session.tabId;
-  astNextBtn.disabled = !isReadyNext;
-  if (astSkipBtn) astSkipBtn.disabled = isFinished || st === "Idle";
-  if (astApproveSheetBtn) astApproveSheetBtn.disabled = !session.pendingSheetPreview?.planFingerprint;
-  astPauseBtn.disabled = !isAwaiting && !isReadyNext;
-  astResumeBtn.disabled = !isPaused;
-  astStopBtn.disabled = isFinished;
+  astStartBtn.disabled = busy || (!isFinished && st !== "Idle");
+  if (astAttachTabBtn) astAttachTabBtn.disabled = busy || isFinished;
+  astInspectBtn.disabled = busy || !isAwaiting || !session.tabId;
+  astNextBtn.disabled = busy || !isReadyNext;
+  if (astSkipBtn) astSkipBtn.disabled = busy || isFinished || st === "Idle";
+  if (astApproveSheetBtn) astApproveSheetBtn.disabled = busy || !pendingPreview?.planFingerprint;
+  astPauseBtn.disabled = busy || (!isAwaiting && !isReadyNext);
+  astResumeBtn.disabled = busy || !isPaused;
+  astStopBtn.disabled = isFinished && !busy;
 
   if (session.lastError) setBanner(astFeedbackEl, "error", session.lastError);
   else if (session.manualInstruction) setBanner(astFeedbackEl, "info", session.manualInstruction);
+  else setBanner(astFeedbackEl, null, "");
+
+  renderLocationState(latestLocationState, { populateInputs: false });
 }
 
 astRefreshTabsBtn?.addEventListener("click", async () => {
@@ -891,63 +1009,103 @@ astAttachTabBtn?.addEventListener("click", async () => {
   if (!Number.isInteger(tabId) || tabId <= 0) {
     return setBanner(astFeedbackEl, "error", "Select an open Google Search tab first.");
   }
-  const res = await chrome.runtime.sendMessage({ type: MESSAGE_TYPES.ASSISTED_ATTACH_TAB, payload: { tabId } });
-  if (res?.session) renderAssistedSession(res.session);
-  setBanner(astFeedbackEl, res?.ok ? "success" : "error", res?.ok ? `Attached Tab #${tabId}.` : res?.error || "Failed attaching tab.");
+  await runAssistedAction("Attaching search tab", async () => {
+    const res = await chrome.runtime.sendMessage({ type: MESSAGE_TYPES.ASSISTED_ATTACH_TAB, payload: { tabId } });
+    if (res?.session) renderAssistedSession(res.session);
+    setBanner(astFeedbackEl, res?.ok ? "success" : "error", res?.ok ? `Attached Tab #${tabId} and verified GPS.` : res?.error || "Failed attaching tab.");
+  });
 });
 astStartBtn?.addEventListener("click", async () => {
   const entries = parsedBulkQueueInput || parseKeywordTextInput(bulkKeywordsInput.value);
   if (entries.length === 0) return setBanner(astFeedbackEl, "error", "Load or select at least one keyword first.");
   const ws = clientsPage.getActiveWorkspace();
-  const res = await chrome.runtime.sendMessage({
-    type: MESSAGE_TYPES.ASSISTED_START,
-    payload: {
-      clientId: ws?.client?.clientId || null,
-      locationId: ws?.selectedLocation?.locationId || null,
-      tabId: astTabSelect?.value ? Number(astTabSelect.value) : null,
-      keywords: entries,
-      searchDepth: Math.min(50, Number(rankDepthSelect.value) || 50),
-      autoUpdateSheet: Boolean(astAutoSheetChk?.checked),
-      sheetMode: astSheetModeSelect?.value || "dry-run",
-      isAuthorized: Boolean(bulkAuthorizedChk?.checked),
-    },
+  await runAssistedAction("Starting session", async () => {
+    const res = await chrome.runtime.sendMessage({
+      type: MESSAGE_TYPES.ASSISTED_START,
+      payload: {
+        clientId: ws?.client?.clientId || null,
+        locationId: ws?.selectedLocation?.locationId || null,
+        tabId: astTabSelect?.value ? Number(astTabSelect.value) : null,
+        keywords: entries,
+        searchDepth: Math.min(50, Number(rankDepthSelect.value) || 50),
+        autoUpdateSheet: Boolean(astAutoSheetChk?.checked),
+        sheetMode: astSheetModeSelect?.value || "dry-run",
+        isAuthorized: Boolean(bulkAuthorizedChk?.checked),
+      },
+    });
+    if (res?.session) renderAssistedSession(res.session);
+    await refreshAssistedTabs(res?.session?.tabId || null);
+    if (!res?.ok) setBanner(astFeedbackEl, "error", res?.error || "Failed starting sequential assisted session.");
   });
-  if (res?.session) renderAssistedSession(res.session);
-  await refreshAssistedTabs(res?.session?.tabId || null);
-  if (!res?.ok) setBanner(astFeedbackEl, "error", res?.error || "Failed starting sequential assisted session.");
 });
 astInspectBtn?.addEventListener("click", async () => {
-  const res = await chrome.runtime.sendMessage({ type: MESSAGE_TYPES.ASSISTED_INSPECT_PAGE });
-  if (res?.session) renderAssistedSession(res.session);
-  if (!res?.ok && res?.error) setBanner(astFeedbackEl, "error", res.error);
+  await runAssistedAction("Inspecting current page", async () => {
+    const res = await chrome.runtime.sendMessage({ type: MESSAGE_TYPES.ASSISTED_INSPECT_PAGE });
+    if (res?.session) renderAssistedSession(res.session);
+    if (!res?.ok && res?.error) setBanner(astFeedbackEl, "error", res.error);
+  });
 });
 astNextBtn?.addEventListener("click", async () => {
-  const res = await chrome.runtime.sendMessage({ type: MESSAGE_TYPES.ASSISTED_NEXT_KEYWORD });
-  if (res?.session) renderAssistedSession(res.session);
-  if (!res?.ok && res?.error) setBanner(astFeedbackEl, "error", res.error);
+  await runAssistedAction("Advancing keyword", async () => {
+    const res = await chrome.runtime.sendMessage({ type: MESSAGE_TYPES.ASSISTED_NEXT_KEYWORD });
+    if (res?.session) renderAssistedSession(res.session);
+    if (!res?.ok && res?.error) setBanner(astFeedbackEl, "error", res.error);
+  });
 });
 astSkipBtn?.addEventListener("click", async () => {
-  const res = await chrome.runtime.sendMessage({ type: MESSAGE_TYPES.ASSISTED_SKIP_KEYWORD, payload: { reason: "Skipped manually by operator" } });
-  if (res?.session) renderAssistedSession(res.session);
-  if (!res?.ok && res?.error) setBanner(astFeedbackEl, "error", res.error);
+  await runAssistedAction("Skipping keyword", async () => {
+    const res = await chrome.runtime.sendMessage({ type: MESSAGE_TYPES.ASSISTED_SKIP_KEYWORD, payload: { reason: "Skipped manually by operator" } });
+    if (res?.session) renderAssistedSession(res.session);
+    if (!res?.ok && res?.error) setBanner(astFeedbackEl, "error", res.error);
+  });
 });
 astApproveSheetBtn?.addEventListener("click", async () => {
-  const res = await chrome.runtime.sendMessage({ type: MESSAGE_TYPES.ASSISTED_APPROVE_SHEET_UPDATE, payload: { approved: true } });
-  if (res?.session) renderAssistedSession(res.session);
-  setBanner(astFeedbackEl, res?.ok ? "success" : "error", res?.ok ? "Sandbox Google Sheet updated." : res?.error || "Sheet update failed.");
+  const curTask = latestAssistedSession?.queue?.[latestAssistedSession.currentIndex] || null;
+  const preview = curTask?.pendingPreview || latestAssistedSession?.pendingSheetPreview || null;
+  if (!latestAssistedSession || !curTask || !preview) {
+    return setBanner(astFeedbackEl, "error", "No pending spreadsheet preview to approve.");
+  }
+  await runAssistedAction("Writing sandbox sheet", async () => {
+    const res = await chrome.runtime.sendMessage({
+      type: MESSAGE_TYPES.ASSISTED_APPROVE_SHEET_UPDATE,
+      payload: {
+        approved: true,
+        sessionId: latestAssistedSession.sessionId,
+        taskId: curTask.taskId,
+        planFingerprint: preview.planFingerprint,
+        spreadsheetId: preview.spreadsheetId,
+        worksheetId: preview.worksheetId,
+        reportingDate: preview.reportingDate || latestAssistedSession.reportingDate,
+        mode: astSheetModeSelect?.value || "dry-run",
+      },
+    });
+    if (res?.session) renderAssistedSession(res.session);
+    setBanner(astFeedbackEl, res?.ok ? "success" : "error", res?.ok ? "Sandbox Google Sheet updated." : res?.error || "Sheet update failed.");
+  });
 });
 astPauseBtn?.addEventListener("click", async () => {
-  const res = await chrome.runtime.sendMessage({ type: MESSAGE_TYPES.ASSISTED_PAUSE });
-  if (res?.session) renderAssistedSession(res.session);
+  await runAssistedAction("Pausing session", async () => {
+    const res = await chrome.runtime.sendMessage({ type: MESSAGE_TYPES.ASSISTED_PAUSE });
+    if (res?.session) renderAssistedSession(res.session);
+  });
 });
 astResumeBtn?.addEventListener("click", async () => {
-  const res = await chrome.runtime.sendMessage({ type: MESSAGE_TYPES.ASSISTED_RESUME });
-  if (res?.session) renderAssistedSession(res.session);
-  if (!res?.ok && res?.error) setBanner(astFeedbackEl, "error", res.error);
+  await runAssistedAction("Resuming session", async () => {
+    const res = await chrome.runtime.sendMessage({ type: MESSAGE_TYPES.ASSISTED_RESUME });
+    if (res?.session) renderAssistedSession(res.session);
+    if (!res?.ok && res?.error) setBanner(astFeedbackEl, "error", res.error);
+  });
 });
 astStopBtn?.addEventListener("click", async () => {
+  // Stop intentionally bypasses runAssistedAction so it can cancel a stuck operation immediately
   const res = await chrome.runtime.sendMessage({ type: MESSAGE_TYPES.ASSISTED_STOP });
+  assistedInFlightOp = null;
   if (res?.session) renderAssistedSession(res.session);
+  if (res?.ok) {
+    setBanner(astFeedbackEl, "success", "Assisted session stopped safely.");
+  } else if (res?.error) {
+    setBanner(astFeedbackEl, "error", res.error);
+  }
 });
 
 // Google Sheets Events

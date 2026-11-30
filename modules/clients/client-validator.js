@@ -176,6 +176,7 @@ export function validateClientLocation({
   locationName,
   targetCity = "",
   stateRegion = "",
+  state = "",
   country = "Australia",
   latitude,
   longitude,
@@ -194,15 +195,20 @@ export function validateClientLocation({
   if (!String(locationName || "").trim()) {
     errors.push("Location name is required.");
   }
+  if (country === "" || country === null) {
+    errors.push("Country is required. Please select a country.");
+  }
 
-  const preset = getCountryPreset(country);
+  const resolvedState = String(stateRegion || state || "").trim();
+  const preset = getCountryPreset(country || "Australia");
   const coordRes = validateLocationInput({
     locationName,
     targetCity: targetCity || locationName,
+    targetState: resolvedState,
     latitude,
     longitude,
     accuracy,
-    country,
+    country: country || "Australia",
     language: language || preset.defaultLanguage,
     googleDomain: googleDomain || preset.googleDomain,
   });
@@ -227,7 +233,8 @@ export function validateClientLocation({
       clientId: String(clientId).trim(),
       locationName: coordRes.value.locationName,
       targetCity: coordRes.value.targetCity,
-      stateRegion: String(stateRegion || "").trim(),
+      stateRegion: resolvedState,
+      state: resolvedState,
       country: coordRes.value.country,
       latitude: coordRes.value.latitude,
       longitude: coordRes.value.longitude,
