@@ -88,7 +88,8 @@ function buildGeolocationProbeExpression(timeoutMs) {
         ok: false,
         code: "SITE_PERMISSION_BLOCKED",
         permissionStatus: "denied",
-        error: "Site-level geolocation permission is blocked for this origin in Chrome. Open the dedicated tab, allow Location access in Chrome's site settings, then reapply and retest."
+        pageOrigin: window.location.origin,
+        error: "Site-level geolocation permission is blocked for " + window.location.origin + " in Chrome. Open Site settings for " + window.location.origin + ", set Location to Allow, then reapply and retest.",
       };
     }
     return await new Promise((resolve) => {
@@ -96,6 +97,7 @@ function buildGeolocationProbeExpression(timeoutMs) {
         (pos) => resolve({
           ok: true,
           permissionStatus: permissionStatus === "prompt" ? "granted" : permissionStatus,
+          pageOrigin: window.location.origin,
           latitude: pos.coords.latitude,
           longitude: pos.coords.longitude,
           accuracy: pos.coords.accuracy
@@ -104,14 +106,15 @@ function buildGeolocationProbeExpression(timeoutMs) {
           const code = err.code === 1
             ? (permissionStatus === "prompt" ? "PERMISSION_PROMPT_DENIED" : "USER_DENIED_PERMISSION")
             : err.code === 2
-              ? "POSITION_UNAVAILABLE"
+              ? (/os|system|unavailable|disabled/i.test(err.message || "") ? "OS_LOCATION_RESTRICTED" : "POSITION_UNAVAILABLE")
               : err.code === 3
-                ? "POSITION_TIMEOUT"
+                ? (permissionStatus === "prompt" ? "PERMISSION_PROMPT_PENDING" : "POSITION_TIMEOUT")
                 : "POSITION_ERROR";
           resolve({
             ok: false,
             code,
             permissionStatus: err.code === 1 ? "denied" : permissionStatus,
+            pageOrigin: window.location.origin,
             error: err.message || "Geolocation lookup failed."
           });
         },

@@ -42,7 +42,7 @@
         <header class="saas-topbar">
           <div>
             <strong style="font-size: 16px;">Digital Minds Rank Tracker</strong>
-            <span id="dash-phase-chip" class="phase-chip" style="margin-left: 8px;">v1.0.0-rc.3 — Agency Rank Tracker</span>
+            <span id="dash-phase-chip" class="phase-chip" style="margin-left: 8px;">v1.0.0-rc.4 — Agency Rank Tracker</span>
           </div>
           <div class="topbar-controls">
             <select id="topbar-client-select" class="topbar-client-select" aria-label="Quick client switcher">
@@ -511,6 +511,23 @@
                   <input id="upd-confirm-chk" type="checkbox" />
                   Confirm reviewed preview, verified row numbers, and verified backup before updating.
                 </label>
+                <div id="sheets-sandbox-panel" class="status-panel" style="margin-top: 12px;">
+                  <div class="card-header" style="margin-bottom: 6px;">
+                    <div>
+                      <h4 style="margin: 0;">Authorized Sandbox Spreadsheets</h4>
+                      <p class="muted" style="margin: 2px 0 0;">Register a copied test spreadsheet ID here before running Sandbox Sheet Writes.</p>
+                    </div>
+                  </div>
+                  <div class="form-grid-2">
+                    <div class="form-row"><label for="sheets-sandbox-id">Sandbox Spreadsheet ID or URL</label><input id="sheets-sandbox-id" type="text" placeholder="Spreadsheet ID or https://docs.google.com/spreadsheets/d/..." /></div>
+                    <div class="form-row"><label for="sheets-sandbox-label">Sandbox Label</label><input id="sheets-sandbox-label" type="text" placeholder="e.g. Denver Client Test Copy" /></div>
+                  </div>
+                  <div class="actions" style="margin-top: 6px;">
+                    <label class="checkbox-inline"><input id="sheets-sandbox-auth-chk" type="checkbox" /> Confirm this is a dedicated test/sandbox copy (not a production client sheet)</label>
+                    <button id="btn-sheets-register-sandbox" class="btn-outline btn-compact" type="button">Authorize Sandbox Sheet</button>
+                  </div>
+                  <div id="sheets-sandbox-list" class="muted" style="margin-top: 6px; font-size: 12px;">No sandbox spreadsheets registered yet.</div>
+                </div>
               </div>
               <div id="upd-preview-panel" class="status-panel hidden">
                 <h3>Dry-Run Before &amp; After Preview</h3>
@@ -567,9 +584,10 @@
                 <span id="loc-state-pill" class="pill pill-neutral">Not configured</span>
               </div>
               <form id="location-form" class="location-form" novalidate>
-                <div class="form-grid-2">
+                <div class="form-grid-3">
                   <div class="form-row"><label for="loc-name">Location name</label><input id="loc-name" type="text" placeholder="e.g. Sydney CBD" /></div>
                   <div class="form-row"><label for="loc-city">Target city</label><input id="loc-city" type="text" placeholder="e.g. Sydney" /></div>
+                  <div class="form-row"><label for="loc-state">State / Region</label><input id="loc-state" type="text" placeholder="e.g. Colorado / CO" /></div>
                 </div>
                 <div class="form-grid-2">
                   <div class="form-row"><label for="loc-lat">Latitude</label><input id="loc-lat" type="text" inputmode="decimal" placeholder="-33.8688 (or paste pair)" /></div>
@@ -689,9 +707,16 @@
                 <div class="card-header" style="margin-bottom: 8px;">
                   <div>
                     <h3>Sequential Assisted Workflow (1 Keyword at a Time)</h3>
-                    <p class="muted">Processes one keyword at a time on one dedicated tab (up to 50 results), stops on match or CAPTCHA, and reuses the same reporting date column.</p>
+                    <p class="muted">Select an open Google Search tab or start a session, search manually on Google, then inspect each page (up to 50 organic results).</p>
                   </div>
                   <span id="ast-status-pill" class="pill pill-neutral">Idle</span>
+                </div>
+                <div class="actions" style="margin: 8px 0; flex-wrap: wrap;">
+                  <select id="ast-tab-select" class="inline-input" style="min-width: 260px; flex: 1;">
+                    <option value="">Select an open Chrome Google Search tab...</option>
+                  </select>
+                  <button id="btn-ast-refresh-tabs" class="btn-outline btn-compact" type="button">Refresh Tabs</button>
+                  <button id="btn-ast-attach-tab" class="btn-outline btn-compact" type="button">Attach Selected Tab</button>
                 </div>
                 <div class="metrics-grid">
                   <div class="summary-chip"><span class="summary-label">Current Keyword</span><span id="ast-current-kw" class="summary-val">-</span></div>
@@ -700,7 +725,10 @@
                   <div class="summary-chip"><span class="summary-label">Ranking Position</span><span id="ast-rank-pos" class="summary-val">-</span></div>
                   <div class="summary-chip"><span class="summary-label">Ranking URL</span><span id="ast-rank-url" class="summary-val">-</span></div>
                   <div class="summary-chip"><span class="summary-label">Location Status</span><span id="ast-loc-status" class="summary-val">-</span></div>
+                  <div class="summary-chip"><span class="summary-label">Attached Tab / Debugger</span><span id="ast-tab-info" class="summary-val">No tab attached</span></div>
+                  <div class="summary-chip"><span class="summary-label">Search Access / Gate</span><span id="ast-restriction-status" class="summary-val">Normal</span></div>
                   <div class="summary-chip"><span class="summary-label">Google Sheets</span><span id="ast-sheet-status" class="summary-val">-</span></div>
+                  <div class="summary-chip"><span class="summary-label">Sheet Update Preview</span><span id="ast-preview-status" class="summary-val">None</span></div>
                   <div class="summary-chip"><span class="summary-label">Completed / Remaining</span><span id="ast-progress-counts" class="summary-val">0 / 0</span></div>
                 </div>
                 <div class="actions" style="margin: 8px 0;">
@@ -715,6 +743,8 @@
                   <button id="btn-ast-start" class="btn-navy" type="button">Start Assisted</button>
                   <button id="btn-ast-inspect" class="btn-outline" type="button" disabled>Inspect Current Page</button>
                   <button id="btn-ast-next" class="btn-outline" type="button" disabled>Next Keyword</button>
+                  <button id="btn-ast-skip" class="btn-outline" type="button" disabled>Skip Keyword</button>
+                  <button id="btn-ast-approve-sheet" class="btn-navy" type="button" disabled>Approve &amp; Write Sandbox Sheet</button>
                   <button id="btn-ast-pause" class="btn-outline" type="button" disabled>Pause</button>
                   <button id="btn-ast-resume" class="btn-outline" type="button" disabled>Resume</button>
                   <button id="btn-ast-stop" class="btn-outline" type="button" disabled>Stop</button>

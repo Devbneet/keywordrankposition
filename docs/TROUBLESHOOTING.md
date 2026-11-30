@@ -2,9 +2,13 @@
 
 ## 1. Location & Debugger Issues
 
+- **`Site-level geolocation permission is blocked` or `PERMISSION_PROMPT_PENDING`**:
+  - Open Chrome Site settings for the displayed Google origin (e.g. `https://www.google.com`), set **Location** to **Allow**, reload the tab, then click **Attach Selected Tab** / **Test Location**.
+- **Dashboard Location Inputs Show Australia After Selecting a US Client**:
+  - Fixed in `v1.0.0-rc.4`: the active client's saved location (including `State / Region`, `Language`, and `Google Domain`) is preserved on startup instead of being overwritten by previous session defaults.
 - **"Debugger failed to attach" or `Target closed`**:
   - Close Chrome DevTools on the verification tab (only one debugger client can attach to a tab at a time).
-  - Click **Reset Location**, then **Apply Browser Location** again.
+  - In Sequential Assisted Workflow, use **Refresh Tabs** -> **Attach Selected Tab** to reattach a Google Search tab cleanly, or click **Reset Location** and **Apply Location**.
 - **"Location mismatch" or `IP-Based` only on Google**:
   - Google may fall back to IP geolocation if the dedicated tab did not receive GPS permission or if Google's location cookie is stale.
   - Click **Apply to Google Search**, grant location permission when prompted, and re-run **Verify Google Location**.

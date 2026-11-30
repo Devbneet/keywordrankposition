@@ -51,6 +51,7 @@ const runHealthBtn = document.getElementById("dash-run-health-btn");
 const locationForm = document.getElementById("location-form");
 const locNameInput = document.getElementById("loc-name");
 const locCityInput = document.getElementById("loc-city");
+const locStateInput = document.getElementById("loc-state");
 const locLatInput = document.getElementById("loc-lat");
 const locLngInput = document.getElementById("loc-lng");
 const locAccuracyInput = document.getElementById("loc-accuracy");
@@ -176,13 +177,19 @@ const bulkRetryBtn = document.getElementById("btn-bulk-retry");
 const bulkExportBtn = document.getElementById("btn-bulk-export");
 const bulkClearBtn = document.getElementById("btn-bulk-clear");
 const astStatusPillEl = document.getElementById("ast-status-pill");
+const astTabSelect = document.getElementById("ast-tab-select");
+const astRefreshTabsBtn = document.getElementById("btn-ast-refresh-tabs");
+const astAttachTabBtn = document.getElementById("btn-ast-attach-tab");
 const astCurrentKwEl = document.getElementById("ast-current-kw");
 const astCurrentPageEl = document.getElementById("ast-current-page");
 const astCheckedCountEl = document.getElementById("ast-checked-count");
 const astRankPosEl = document.getElementById("ast-rank-pos");
 const astRankUrlEl = document.getElementById("ast-rank-url");
 const astLocStatusEl = document.getElementById("ast-loc-status");
+const astTabInfoEl = document.getElementById("ast-tab-info");
+const astRestrictionStatusEl = document.getElementById("ast-restriction-status");
 const astSheetStatusEl = document.getElementById("ast-sheet-status");
+const astPreviewStatusEl = document.getElementById("ast-preview-status");
 const astProgressCountsEl = document.getElementById("ast-progress-counts");
 const astAutoSheetChk = document.getElementById("ast-auto-sheet");
 const astSheetModeSelect = document.getElementById("ast-sheet-mode");
@@ -190,6 +197,8 @@ const astFeedbackEl = document.getElementById("ast-feedback");
 const astStartBtn = document.getElementById("btn-ast-start");
 const astInspectBtn = document.getElementById("btn-ast-inspect");
 const astNextBtn = document.getElementById("btn-ast-next");
+const astSkipBtn = document.getElementById("btn-ast-skip");
+const astApproveSheetBtn = document.getElementById("btn-ast-approve-sheet");
 const astPauseBtn = document.getElementById("btn-ast-pause");
 const astResumeBtn = document.getElementById("btn-ast-resume");
 const astStopBtn = document.getElementById("btn-ast-stop");
@@ -267,6 +276,11 @@ const updMStructureEl = document.getElementById("upd-m-structure");
 const updPreviewTbody = document.getElementById("upd-preview-tbody");
 const updJournalPanel = document.getElementById("upd-journal-panel");
 const updJournalTbody = document.getElementById("upd-journal-tbody");
+const sheetsSandboxIdInput = document.getElementById("sheets-sandbox-id");
+const sheetsSandboxLabelInput = document.getElementById("sheets-sandbox-label");
+const sheetsSandboxAuthChk = document.getElementById("sheets-sandbox-auth-chk");
+const sheetsRegisterSandboxBtn = document.getElementById("btn-sheets-register-sandbox");
+const sheetsSandboxListEl = document.getElementById("sheets-sandbox-list");
 
 let latestLocationState = null;
 let latestRankingState = null;
@@ -331,6 +345,7 @@ function renderLocationState(state, { populateInputs = false } = {}) {
   if (populateInputs && state?.config) {
     locNameInput.value = state.config.locationName || "";
     locCityInput.value = state.config.targetCity || "";
+    if (locStateInput) locStateInput.value = state.config.state || "";
     locLatInput.value = state.config.latitude ?? "";
     locLngInput.value = state.config.longitude ?? "";
     locAccuracyInput.value = state.config.accuracy ?? 20;
@@ -339,7 +354,14 @@ function renderLocationState(state, { populateInputs = false } = {}) {
     if (state.config.googleDomain) locGoogleDomainSelect.value = state.config.googleDomain;
     if (state.config.testPageUrl) locTestUrlInput.value = state.config.testPageUrl;
   }
-  const s = state?.state || LOCATION_STATES.NOT_CONFIGURED;
+  const hasReportedCoords =
+    state?.reportedCoords &&
+    Number.isFinite(Number(state.reportedCoords.latitude)) &&
+    Number.isFinite(Number(state.reportedCoords.longitude));
+  let s = state?.state || LOCATION_STATES.NOT_CONFIGURED;
+  if (s === LOCATION_STATES.GPS_VERIFIED && !hasReportedCoords) {
+    s = LOCATION_STATES.GPS_APPLIED;
+  }
   setPill(
     locStatePillEl,
     s === LOCATION_STATES.GPS_VERIFIED || s === LOCATION_STATES.GOOGLE_MATCHED
@@ -352,15 +374,19 @@ function renderLocationState(state, { populateInputs = false } = {}) {
     s
   );
   statusTargetLocationEl.textContent = state?.config
-    ? `${[state.config.locationName, state.config.targetCity].filter(Boolean).join(" / ")} · ${state.config.country} (${state.config.googleDomain})`
+    ? `${[state.config.locationName, state.config.targetCity, state.config.state].filter(Boolean).join(" / ")} · ${state.config.country} (${state.config.googleDomain})`
     : "Not configured";
   statusConfiguredCoordsEl.textContent = state?.config
     ? `${state.config.latitude}, ${state.config.longitude} (±${state.config.accuracy}m)`
     : "Not configured";
-  statusReportedCoordsEl.textContent = state?.reportedGps
-    ? `${state.reportedGps.latitude}, ${state.reportedGps.longitude} (±${state.reportedGps.accuracy}m)`
+  statusReportedCoordsEl.textContent = hasReportedCoords
+    ? `${state.reportedCoords.latitude}, ${state.reportedCoords.longitude} (±${state.reportedCoords.accuracy}m)`
     : "Not tested";
-  statusBrowserGpsEl.textContent = state?.browserGpsStatus || LOCATION_STATES.NOT_CONFIGURED;
+  statusBrowserGpsEl.textContent = hasReportedCoords
+    ? state?.browserGpsStatus || LOCATION_STATES.GPS_VERIFIED
+    : state?.browserGpsStatus === LOCATION_STATES.GPS_VERIFIED
+      ? "Not verified (missing coordinates)"
+      : state?.browserGpsStatus || LOCATION_STATES.NOT_CONFIGURED;
   statusGoogleDetectedEl.textContent = state?.googleDetectedLocation || "-";
   statusGoogleSourceEl.textContent = state?.googleLocationSource || "-";
   statusGoogleLocationEl.textContent = state?.googleLocationStatus || GOOGLE_LOCATION_STATUSES.UNVERIFIED;
@@ -483,12 +509,15 @@ function applyWorkspaceToSharedInputs(workspace) {
     const l = workspace.selectedLocation;
     locNameInput.value = l.locationName || "";
     locCityInput.value = l.targetCity || l.locationName || "";
+    if (locStateInput) locStateInput.value = l.state || "";
     locLatInput.value = String(l.latitude ?? "");
     locLngInput.value = String(l.longitude ?? "");
     locAccuracyInput.value = String(l.accuracy ?? 20);
-    if (l.country) locCountrySelect.value = l.country;
-    if (l.language) locLanguageSelect.value = l.language;
-    if (l.googleDomain) locGoogleDomainSelect.value = l.googleDomain;
+    const country = l.country || locCountrySelect.value;
+    const preset = getCountryPreset(country);
+    if (country) locCountrySelect.value = country;
+    locLanguageSelect.value = l.language || preset.defaultLanguage;
+    locGoogleDomainSelect.value = l.googleDomain || preset.googleDomain;
     if (l.searchDepth) rankDepthSelect.value = String(l.searchDepth);
   }
   renderSharedContextSummaries();
@@ -631,13 +660,13 @@ async function sendLocationAction(type, payload) {
   if (res?.state) renderLocationState(res.state);
   setBanner(locFeedbackEl, res?.ok ? "success" : "error", res?.errors?.join(" ") || res?.error || (res?.ok ? "Location action succeeded." : "Verification incomplete."));
 }
-locationForm.addEventListener("submit", (e) => { e.preventDefault(); sendLocationAction(MESSAGE_TYPES.LOCATION_APPLY, { locationName: locNameInput.value, targetCity: locCityInput.value, latitude: locLatInput.value, longitude: locLngInput.value, accuracy: locAccuracyInput.value, country: locCountrySelect.value, language: locLanguageSelect.value, googleDomain: locGoogleDomainSelect.value, testPageUrl: locTestUrlInput.value }); });
+locationForm.addEventListener("submit", (e) => { e.preventDefault(); sendLocationAction(MESSAGE_TYPES.LOCATION_APPLY, { locationName: locNameInput.value, targetCity: locCityInput.value, state: locStateInput?.value || "", latitude: locLatInput.value, longitude: locLngInput.value, accuracy: locAccuracyInput.value, country: locCountrySelect.value, language: locLanguageSelect.value, googleDomain: locGoogleDomainSelect.value, testPageUrl: locTestUrlInput.value }); });
 testLocationBtn.addEventListener("click", () => sendLocationAction(MESSAGE_TYPES.LOCATION_TEST));
 openTestTabBtn.addEventListener("click", () => sendLocationAction(MESSAGE_TYPES.LOCATION_OPEN_TEST_TAB, { testPageUrl: locTestUrlInput.value }));
 resetLocationBtn.addEventListener("click", () => sendLocationAction(MESSAGE_TYPES.LOCATION_RESET));
-applyGoogleBtn.addEventListener("click", () => sendLocationAction(MESSAGE_TYPES.GOOGLE_LOCATION_APPLY, { locationName: locNameInput.value, targetCity: locCityInput.value, latitude: locLatInput.value, longitude: locLngInput.value, accuracy: locAccuracyInput.value, country: locCountrySelect.value, language: locLanguageSelect.value, googleDomain: locGoogleDomainSelect.value }));
+applyGoogleBtn.addEventListener("click", () => sendLocationAction(MESSAGE_TYPES.GOOGLE_LOCATION_APPLY, { locationName: locNameInput.value, targetCity: locCityInput.value, state: locStateInput?.value || "", latitude: locLatInput.value, longitude: locLngInput.value, accuracy: locAccuracyInput.value, country: locCountrySelect.value, language: locLanguageSelect.value, googleDomain: locGoogleDomainSelect.value }));
 verifyGoogleBtn.addEventListener("click", () => sendLocationAction(MESSAGE_TYPES.GOOGLE_LOCATION_VERIFY, { clickUpdateLocation: chkUpdateLocation.checked }));
-openGoogleBtn.addEventListener("click", () => sendLocationAction(MESSAGE_TYPES.GOOGLE_LOCATION_OPEN_SEARCH, { locationName: locNameInput.value, targetCity: locCityInput.value, latitude: locLatInput.value, longitude: locLngInput.value, country: locCountrySelect.value, language: locLanguageSelect.value, googleDomain: locGoogleDomainSelect.value }));
+openGoogleBtn.addEventListener("click", () => sendLocationAction(MESSAGE_TYPES.GOOGLE_LOCATION_OPEN_SEARCH, { locationName: locNameInput.value, targetCity: locCityInput.value, state: locStateInput?.value || "", latitude: locLatInput.value, longitude: locLngInput.value, country: locCountrySelect.value, language: locLanguageSelect.value, googleDomain: locGoogleDomainSelect.value }));
 locLatInput.addEventListener("input", () => { const p = parseCoordinatePair(locLatInput.value); if (p.valid) { locLatInput.value = String(p.latitude); locLngInput.value = String(p.longitude); } });
 locCountrySelect.addEventListener("change", () => { const p = getCountryPreset(locCountrySelect.value); locGoogleDomainSelect.value = p.googleDomain; locLanguageSelect.value = p.defaultLanguage; renderSharedContextSummaries(); });
 
@@ -735,6 +764,38 @@ bulkRetryBtn.addEventListener("click", async () => { const res = await chrome.ru
 bulkExportBtn.addEventListener("click", () => { if (latestBulkState.tasks?.length) downloadTextFile("bulk-keyword-rankings.csv", exportBulkResultsCsv(latestBulkState.job, latestBulkState.tasks), "text/csv;charset=utf-8"); });
 bulkClearBtn.addEventListener("click", async () => { await chrome.runtime.sendMessage({ type: MESSAGE_TYPES.BULK_CLEAR }); renderBulkJobState({ job: null, tasks: [], isBusy: false }); });
 
+async function refreshAssistedTabs(selectedTabId = null) {
+  if (!astTabSelect) return;
+  const res = await chrome.runtime.sendMessage({ type: MESSAGE_TYPES.ASSISTED_LIST_TABS });
+  const prevValue = selectedTabId ?? astTabSelect.value;
+  astTabSelect.replaceChildren(new Option("Select an open Chrome Google Search tab...", ""));
+  for (const t of res?.tabs || []) {
+    const tid = t.id ?? t.tabId;
+    const label = `Tab #${tid}: ${t.title || t.url || "Google Search"}`;
+    const opt = new Option(label, String(tid));
+    astTabSelect.appendChild(opt);
+  }
+  if (prevValue && [...astTabSelect.options].some((o) => o.value === String(prevValue))) {
+    astTabSelect.value = String(prevValue);
+  }
+}
+
+async function refreshAssistedStatus() {
+  const res = await chrome.runtime.sendMessage({ type: MESSAGE_TYPES.ASSISTED_GET_STATUS });
+  if (res?.session) renderAssistedSession(res.session);
+}
+
+async function refreshSandboxSpreadsheets() {
+  if (!sheetsSandboxListEl) return;
+  const res = await chrome.runtime.sendMessage({ type: MESSAGE_TYPES.SHEETS_LIST_SANDBOX });
+  const list = res?.sandboxes || [];
+  if (list.length === 0) {
+    sheetsSandboxListEl.textContent = "No sandbox spreadsheets registered yet.";
+    return;
+  }
+  sheetsSandboxListEl.textContent = `Authorized sandboxes: ${list.map((s) => `${s.label || "Sandbox"} (${s.spreadsheetId})`).join(", ")}`;
+}
+
 function renderAssistedSession(session) {
   if (!astStatusPillEl) return;
   if (!session) {
@@ -745,11 +806,16 @@ function renderAssistedSession(session) {
     astRankPosEl.textContent = "-";
     astRankUrlEl.textContent = "-";
     astLocStatusEl.textContent = "-";
+    if (astTabInfoEl) astTabInfoEl.textContent = "No tab attached";
+    if (astRestrictionStatusEl) astRestrictionStatusEl.textContent = "Normal";
     astSheetStatusEl.textContent = "-";
+    if (astPreviewStatusEl) astPreviewStatusEl.textContent = "None";
     astProgressCountsEl.textContent = "0 / 0";
     astStartBtn.disabled = false;
     astInspectBtn.disabled = true;
     astNextBtn.disabled = true;
+    if (astSkipBtn) astSkipBtn.disabled = true;
+    if (astApproveSheetBtn) astApproveSheetBtn.disabled = true;
     astPauseBtn.disabled = true;
     astResumeBtn.disabled = true;
     astStopBtn.disabled = true;
@@ -757,13 +823,25 @@ function renderAssistedSession(session) {
   }
   const st = session.status || "Idle";
   const isFinished = st === "Completed" || st === "Stopped";
-  const isPaused = st === "Paused" || st.includes("CAPTCHA");
+  const isPaused = st === "Paused" || st.includes("CAPTCHA") || st === "Recovery required";
   const isReadyNext = st === "Target website found" || st === "Keyword completed";
-  const isAwaiting = st === "Awaiting search / page inspection";
+  const isAwaiting = st === "Awaiting search / page inspection" || st === "Awaiting search tab selection";
 
-  setPill(astStatusPillEl, st.includes("CAPTCHA") ? "error" : isReadyNext || st === "Completed" ? "healthy" : isPaused ? "warn" : "pending", st);
+  setPill(
+    astStatusPillEl,
+    st.includes("CAPTCHA") || st === "Recovery required"
+      ? "error"
+      : isReadyNext || st === "Completed"
+        ? "healthy"
+        : isPaused
+          ? "warn"
+          : "pending",
+    st
+  );
   const curTask = session.queue?.[session.currentIndex] || null;
-  const completedCount = (session.queue || []).filter((q) => q.status === "Ranked" || q.status === "Not found").length;
+  const completedCount = (session.queue || []).filter(
+    (q) => q.status === TASK_STATUSES.RANKED || q.status === TASK_STATUSES.NOT_FOUND || q.status === TASK_STATUSES.INCOMPLETE_SEARCH
+  ).length;
   const remainingCount = Math.max(0, (session.queue || []).length - completedCount);
 
   astCurrentKwEl.textContent = curTask?.keyword || "-";
@@ -772,12 +850,31 @@ function renderAssistedSession(session) {
   astRankPosEl.textContent = typeof session.currentPosition === "number" ? `#${session.currentPosition}` : "-";
   astRankUrlEl.textContent = session.currentRankingUrl || "-";
   astLocStatusEl.textContent = session.locationStatusLabel || "-";
+  if (astTabInfoEl) {
+    astTabInfoEl.textContent = session.tabId
+      ? `Tab #${session.tabId} (${session.debuggerAttached ? "Debugger attached" : "Debugger detached"})`
+      : "No tab attached";
+  }
+  if (astRestrictionStatusEl) {
+    astRestrictionStatusEl.textContent = session.restrictionStatus || "Normal";
+  }
   astSheetStatusEl.textContent = session.sheetUpdateStatus || "-";
+  if (astPreviewStatusEl) {
+    const p = session.pendingSheetPreview;
+    astPreviewStatusEl.textContent = p
+      ? `${p.targetColumnLetter}: '${p.reportingDate}' (${p.status}) — Pending Approval`
+      : "None";
+  }
   astProgressCountsEl.textContent = `${completedCount} / ${remainingCount}`;
+  if (session.tabId && astTabSelect && [...astTabSelect.options].some((o) => o.value === String(session.tabId))) {
+    astTabSelect.value = String(session.tabId);
+  }
 
   astStartBtn.disabled = !isFinished && st !== "Idle";
-  astInspectBtn.disabled = !isAwaiting;
+  astInspectBtn.disabled = !isAwaiting || !session.tabId;
   astNextBtn.disabled = !isReadyNext;
+  if (astSkipBtn) astSkipBtn.disabled = isFinished || st === "Idle";
+  if (astApproveSheetBtn) astApproveSheetBtn.disabled = !session.pendingSheetPreview?.planFingerprint;
   astPauseBtn.disabled = !isAwaiting && !isReadyNext;
   astResumeBtn.disabled = !isPaused;
   astStopBtn.disabled = isFinished;
@@ -786,6 +883,18 @@ function renderAssistedSession(session) {
   else if (session.manualInstruction) setBanner(astFeedbackEl, "info", session.manualInstruction);
 }
 
+astRefreshTabsBtn?.addEventListener("click", async () => {
+  await refreshAssistedTabs();
+});
+astAttachTabBtn?.addEventListener("click", async () => {
+  const tabId = Number(astTabSelect?.value);
+  if (!Number.isInteger(tabId) || tabId <= 0) {
+    return setBanner(astFeedbackEl, "error", "Select an open Google Search tab first.");
+  }
+  const res = await chrome.runtime.sendMessage({ type: MESSAGE_TYPES.ASSISTED_ATTACH_TAB, payload: { tabId } });
+  if (res?.session) renderAssistedSession(res.session);
+  setBanner(astFeedbackEl, res?.ok ? "success" : "error", res?.ok ? `Attached Tab #${tabId}.` : res?.error || "Failed attaching tab.");
+});
 astStartBtn?.addEventListener("click", async () => {
   const entries = parsedBulkQueueInput || parseKeywordTextInput(bulkKeywordsInput.value);
   if (entries.length === 0) return setBanner(astFeedbackEl, "error", "Load or select at least one keyword first.");
@@ -795,6 +904,7 @@ astStartBtn?.addEventListener("click", async () => {
     payload: {
       clientId: ws?.client?.clientId || null,
       locationId: ws?.selectedLocation?.locationId || null,
+      tabId: astTabSelect?.value ? Number(astTabSelect.value) : null,
       keywords: entries,
       searchDepth: Math.min(50, Number(rankDepthSelect.value) || 50),
       autoUpdateSheet: Boolean(astAutoSheetChk?.checked),
@@ -803,6 +913,7 @@ astStartBtn?.addEventListener("click", async () => {
     },
   });
   if (res?.session) renderAssistedSession(res.session);
+  await refreshAssistedTabs(res?.session?.tabId || null);
   if (!res?.ok) setBanner(astFeedbackEl, "error", res?.error || "Failed starting sequential assisted session.");
 });
 astInspectBtn?.addEventListener("click", async () => {
@@ -814,6 +925,16 @@ astNextBtn?.addEventListener("click", async () => {
   const res = await chrome.runtime.sendMessage({ type: MESSAGE_TYPES.ASSISTED_NEXT_KEYWORD });
   if (res?.session) renderAssistedSession(res.session);
   if (!res?.ok && res?.error) setBanner(astFeedbackEl, "error", res.error);
+});
+astSkipBtn?.addEventListener("click", async () => {
+  const res = await chrome.runtime.sendMessage({ type: MESSAGE_TYPES.ASSISTED_SKIP_KEYWORD, payload: { reason: "Skipped manually by operator" } });
+  if (res?.session) renderAssistedSession(res.session);
+  if (!res?.ok && res?.error) setBanner(astFeedbackEl, "error", res.error);
+});
+astApproveSheetBtn?.addEventListener("click", async () => {
+  const res = await chrome.runtime.sendMessage({ type: MESSAGE_TYPES.ASSISTED_APPROVE_SHEET_UPDATE, payload: { approved: true } });
+  if (res?.session) renderAssistedSession(res.session);
+  setBanner(astFeedbackEl, res?.ok ? "success" : "error", res?.ok ? "Sandbox Google Sheet updated." : res?.error || "Sheet update failed.");
 });
 astPauseBtn?.addEventListener("click", async () => {
   const res = await chrome.runtime.sendMessage({ type: MESSAGE_TYPES.ASSISTED_PAUSE });
@@ -891,6 +1012,22 @@ sheetsConfirmImportBtn.addEventListener("click", async () => {
     await clientsPage.refreshWorkspace(ws.client.clientId);
     setBanner(sheetsFeedbackEl, "success", `Saved ${r.savedCount} keyword(s) locally.`);
   }
+});
+
+sheetsRegisterSandboxBtn?.addEventListener("click", async () => {
+  const raw = sheetsSandboxIdInput?.value.trim() || "";
+  const match = /\/spreadsheets\/d\/([a-zA-Z0-9-_]+)/.exec(raw);
+  const spreadsheetId = match ? match[1] : raw;
+  const res = await chrome.runtime.sendMessage({
+    type: MESSAGE_TYPES.SHEETS_REGISTER_SANDBOX,
+    payload: {
+      spreadsheetId,
+      label: sheetsSandboxLabelInput?.value.trim() || "Sandbox Copy",
+      ownerConfirmed: Boolean(sheetsSandboxAuthChk?.checked),
+    },
+  });
+  setBanner(sheetsFeedbackEl, res?.ok ? "success" : "error", res?.ok ? `Authorized sandbox spreadsheet ${spreadsheetId}.` : res?.error || "Sandbox registration failed.");
+  await refreshSandboxSpreadsheets();
 });
 
 // Phase 9 Update Events
@@ -1035,12 +1172,12 @@ document.addEventListener("DOMContentLoaded", async () => {
       else if (pageId === "clients") await clientsPage.refreshOverviews({ preserveWorkspace: true });
       else if (pageId === "keyword-rankings") await keywordRankingsPage.refresh({ clients: ovs });
       else if (pageId === "ranking-history") { await rankingHistoryPage.refreshClientsDropdown(ovs); await rankingHistoryPage.loadHistory(); }
-      else if (pageId === "jobs") { await jobsHistoryPage.refresh(); await refreshBulkStatus(); }
+      else if (pageId === "jobs") { await jobsHistoryPage.refresh(); await refreshBulkStatus(); await refreshAssistedStatus(); await refreshAssistedTabs(); }
       else if (pageId === "reports") reportsPage.refreshClients(ovs);
       else if (pageId === "activity-logs") await activityLogsPage.refresh(ovs);
       else if (pageId === "settings") { await settingsPage.refresh(); await runHealthCheck(); }
       else if (pageId === "scheduled-checks") await scheduledChecksPage.refresh(ovs);
-      else if (pageId === "google-sheets") await refreshGoogleAuthStatus();
+      else if (pageId === "google-sheets") { await refreshGoogleAuthStatus(); await refreshSandboxSpreadsheets(); }
     },
   });
 
@@ -1060,9 +1197,12 @@ document.addEventListener("DOMContentLoaded", async () => {
     overviewPage.refresh(),
     scheduledChecksPage.refresh(ovRes?.overviews || []),
     refreshGoogleAuthStatus(),
-    refreshLocationStatus({ populateInputs: true }),
+    refreshSandboxSpreadsheets(),
+    refreshLocationStatus({ populateInputs: !clientsPage.getActiveWorkspace()?.selectedLocation }),
     refreshRankingState(),
     refreshBulkStatus(),
+    refreshAssistedStatus(),
+    refreshAssistedTabs(),
     runHealthCheck(),
   ]);
 });

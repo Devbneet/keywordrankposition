@@ -25,8 +25,15 @@ export function calculateOrganicRanking({
   let hasIncompletePage = Boolean(incompleteReason) || pageList.length === 0;
   let lastError = incompleteReason || (pageList.length === 0 ? "No SERP pages were checked." : null);
   let extractedResultsCount = 0;
+  let expectedPageNumber = 1;
 
   for (const page of pageList) {
+    if (Number.isInteger(page.pageNumber) && page.pageNumber !== expectedPageNumber) {
+      hasIncompletePage = true;
+      lastError = `Skipped or out-of-order SERP page: expected page ${expectedPageNumber}, got page ${page.pageNumber}.`;
+    }
+    expectedPageNumber = (Number.isInteger(page.pageNumber) ? page.pageNumber : expectedPageNumber) + 1;
+
     if (page.pageUrl) {
       const normPageUrl = normalizeUrlForDedupe(page.pageUrl);
       if (seenPageUrls.has(normPageUrl)) {

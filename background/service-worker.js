@@ -439,11 +439,23 @@ export async function handleRuntimeMessage(message, _sender, chromeApi = globalT
     case MESSAGE_TYPES.ASSISTED_START:
       return sequentialAssistedRunner.startSession(message.payload || {});
 
+    case MESSAGE_TYPES.ASSISTED_LIST_TABS:
+      return sequentialAssistedRunner.listEligibleSearchTabs();
+
+    case MESSAGE_TYPES.ASSISTED_ATTACH_TAB:
+      return sequentialAssistedRunner.attachSearchTab(message.payload || {});
+
     case MESSAGE_TYPES.ASSISTED_INSPECT_PAGE:
       return sequentialAssistedRunner.inspectCurrentTabPage(message.payload || {});
 
     case MESSAGE_TYPES.ASSISTED_NEXT_KEYWORD:
       return sequentialAssistedRunner.nextKeyword();
+
+    case MESSAGE_TYPES.ASSISTED_SKIP_KEYWORD:
+      return sequentialAssistedRunner.skipKeyword();
+
+    case MESSAGE_TYPES.ASSISTED_APPROVE_SHEET_UPDATE:
+      return sequentialAssistedRunner.approveSheetUpdate(message.payload || {});
 
     case MESSAGE_TYPES.ASSISTED_PAUSE:
       return sequentialAssistedRunner.pauseSession();
