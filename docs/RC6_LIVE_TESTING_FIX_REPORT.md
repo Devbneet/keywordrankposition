@@ -49,3 +49,4 @@ Added [tests/rc6-regressions.test.mjs](file:///c:/Users/harsh/Documents/KeywordR
 ## 7. Remaining Limitations
 
 - Live Chrome ranking extraction accuracy and live Sandbox Google Sheet writes remain pending manual browser verification; production spreadsheet writes remain disabled.
+
