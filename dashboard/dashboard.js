@@ -359,31 +359,39 @@ function renderLocationState(state, { populateInputs = false } = {}) {
   latestLocationState = state;
   const ws = clientsPage?.getActiveWorkspace?.() || null;
   const ast = latestAssistedSession && latestAssistedSession.status !== "Stopped" ? latestAssistedSession : null;
-  const effectiveConfig = state?.config || ast?.locationConfig || (ws?.selectedLocation ? {
-    locationName: ws.selectedLocation.locationName,
-    targetCity: ws.selectedLocation.targetCity || ws.selectedLocation.locationName,
-    state: ws.selectedLocation.stateRegion || ws.selectedLocation.state || "",
-    latitude: ws.selectedLocation.latitude,
-    longitude: ws.selectedLocation.longitude,
-    accuracy: ws.selectedLocation.accuracy ?? 20,
-    country: ws.selectedLocation.country,
-    language: ws.selectedLocation.language,
-    googleDomain: ws.selectedLocation.googleDomain,
-  } : null);
-  const effectiveReportedCoords = state?.reportedCoords || ast?.reportedCoords || null;
-  const effectiveBrowserGpsStatus = state?.reportedCoords
-    ? state?.browserGpsStatus
-    : ast?.reportedCoords
-      ? ast?.browserGpsStatus
-      : state?.browserGpsStatus;
-  const effectiveTabId = state?.tabId ?? ast?.tabId ?? null;
-  const effectiveLastVerified = state?.lastVerifiedAt || ast?.locationAppliedAt || null;
+  const useAssistedContext = Boolean(
+    ast && (ast.tabId !== null && ast.tabId !== undefined || !state?.state || state.state === LOCATION_STATES.NOT_CONFIGURED)
+  );
+  const effectiveConfig = useAssistedContext
+    ? (ast.locationConfig || null)
+    : (state?.config || (ws?.selectedLocation ? {
+      locationName: ws.selectedLocation.locationName,
+      targetCity: ws.selectedLocation.targetCity || ws.selectedLocation.locationName,
+      state: ws.selectedLocation.stateRegion || ws.selectedLocation.state || "",
+      latitude: ws.selectedLocation.latitude,
+      longitude: ws.selectedLocation.longitude,
+      accuracy: ws.selectedLocation.accuracy ?? 20,
+      country: ws.selectedLocation.country,
+      language: ws.selectedLocation.language,
+      googleDomain: ws.selectedLocation.googleDomain,
+    } : null));
+  const effectiveReportedCoords = useAssistedContext ? (ast?.reportedCoords || null) : (state?.reportedCoords || null);
+  const effectiveBrowserGpsStatus = useAssistedContext
+    ? (ast?.browserGpsStatus || LOCATION_STATES.NOT_CONFIGURED)
+    : (state?.browserGpsStatus || LOCATION_STATES.NOT_CONFIGURED);
+  const effectiveGoogleStatus = useAssistedContext
+    ? (ast?.googleLocationStatus || GOOGLE_LOCATION_STATUSES.UNVERIFIED)
+    : (state?.googleLocationStatus || GOOGLE_LOCATION_STATUSES.UNVERIFIED);
+  const effectiveGoogleDetected = useAssistedContext ? (ast?.googleDetectedLocation || "-") : (state?.googleDetectedLocation || "-");
+  const effectiveGoogleSource = useAssistedContext ? (ast?.googleLocationSource || "-") : (state?.googleLocationSource || "-");
+  const effectiveTabId = useAssistedContext ? (ast?.tabId ?? null) : (state?.tabId ?? null);
+  const effectiveLastVerified = useAssistedContext ? (ast?.lastVerifiedAt || ast?.locationAppliedAt || null) : (state?.lastVerifiedAt || null);
 
   if (locOwnerLabelEl) {
-    locOwnerLabelEl.textContent = state?.tabId !== null && state?.tabId !== undefined
-      ? `Source: Standalone Verification (Tab #${state.tabId})`
-      : ast?.tabId !== null && ast?.tabId !== undefined
-        ? `Source: Sequential Assisted Workflow (Tab #${ast.tabId})`
+    locOwnerLabelEl.textContent = useAssistedContext
+      ? (effectiveTabId !== null ? `Source: Sequential Assisted Workflow (Tab #${effectiveTabId})` : `Source: Sequential Assisted Workflow`)
+      : state?.tabId !== null && state?.tabId !== undefined
+        ? `Source: Standalone Verification (Tab #${state.tabId})`
         : ws?.client
           ? `Source: Client '${ws.client.clientName}'`
           : "Source: Standalone Verification";
@@ -405,7 +413,13 @@ function renderLocationState(state, { populateInputs = false } = {}) {
     effectiveReportedCoords &&
     Number.isFinite(Number(effectiveReportedCoords.latitude)) &&
     Number.isFinite(Number(effectiveReportedCoords.longitude));
-  let s = state?.state || (hasReportedCoords ? effectiveBrowserGpsStatus : LOCATION_STATES.NOT_CONFIGURED);
+  let s = useAssistedContext
+    ? (effectiveGoogleStatus === GOOGLE_LOCATION_STATUSES.MATCHED
+      ? LOCATION_STATES.GOOGLE_MATCHED
+      : hasReportedCoords
+        ? LOCATION_STATES.GPS_VERIFIED
+        : effectiveBrowserGpsStatus)
+    : (state?.state || LOCATION_STATES.NOT_CONFIGURED);
   if (s === LOCATION_STATES.GPS_VERIFIED && !hasReportedCoords) {
     s = LOCATION_STATES.GPS_APPLIED;
   }
@@ -434,12 +448,12 @@ function renderLocationState(state, { populateInputs = false } = {}) {
     : effectiveBrowserGpsStatus === LOCATION_STATES.GPS_VERIFIED
       ? "Not verified (missing coordinates)"
       : effectiveBrowserGpsStatus || LOCATION_STATES.NOT_CONFIGURED;
-  statusGoogleDetectedEl.textContent = state?.googleDetectedLocation || "-";
-  statusGoogleSourceEl.textContent = state?.googleLocationSource || "-";
-  statusGoogleLocationEl.textContent = state?.googleLocationStatus || GOOGLE_LOCATION_STATUSES.UNVERIFIED;
+  statusGoogleDetectedEl.textContent = effectiveGoogleDetected;
+  statusGoogleSourceEl.textContent = effectiveGoogleSource;
+  statusGoogleLocationEl.textContent = effectiveGoogleStatus;
   statusTabIdEl.textContent = effectiveTabId !== null && effectiveTabId !== undefined ? `Tab #${effectiveTabId}` : "None";
   statusLastVerifiedEl.textContent = effectiveLastVerified ? new Date(effectiveLastVerified).toLocaleString() : "-";
-  statusErrorsWarningsEl.textContent = state?.lastError || state?.warningMessage || ast?.lastError || "None";
+  statusErrorsWarningsEl.textContent = (useAssistedContext ? ast?.lastError : (state?.lastError || state?.warningMessage)) || "None";
   renderSharedContextSummaries();
 }
 
@@ -554,6 +568,13 @@ function applyWorkspaceToSharedInputs(workspace) {
   rankDomainInput.value = client.websiteDomain || "";
   if (workspace.selectedLocation) {
     const l = workspace.selectedLocation;
+    if (
+      latestLocationState?.config &&
+      (latestLocationState.config.country !== l.country ||
+        Math.abs((latestLocationState.config.latitude ?? 999) - Number(l.latitude)) > 0.01)
+    ) {
+      latestLocationState = null;
+    }
     locNameInput.value = l.locationName || "";
     locCityInput.value = l.targetCity || l.locationName || "";
     if (locStateInput) locStateInput.value = l.stateRegion || l.state || l.targetState || "";
@@ -918,7 +939,7 @@ function renderAssistedSession(session) {
     astRankUrlEl.textContent = "-";
     astLocStatusEl.textContent = "-";
     if (astTabInfoEl) astTabInfoEl.textContent = "No tab attached";
-    if (astRestrictionStatusEl) astRestrictionStatusEl.textContent = "Normal";
+    if (astRestrictionStatusEl) astRestrictionStatusEl.textContent = "Not checked";
     astSheetStatusEl.textContent = "-";
     if (astPreviewStatusEl) astPreviewStatusEl.textContent = "None";
     astProgressCountsEl.textContent = "0 / 0";
@@ -970,7 +991,7 @@ function renderAssistedSession(session) {
       : "No tab attached";
   }
   if (astRestrictionStatusEl) {
-    astRestrictionStatusEl.textContent = session.restrictionStatus || "Normal";
+    astRestrictionStatusEl.textContent = session.restrictionStatus || "Not checked";
   }
   astSheetStatusEl.textContent = session.sheetUpdateStatus || "-";
   const pendingPreview = curTask?.pendingPreview || session.pendingSheetPreview || null;
@@ -1090,8 +1111,18 @@ astPauseBtn?.addEventListener("click", async () => {
   });
 });
 astResumeBtn?.addEventListener("click", async () => {
+  const isRestricted =
+    latestAssistedSession?.status === "Search Blocked (CAPTCHA Paused)" ||
+    latestAssistedSession?.restrictionStatus === "Search restricted";
+  const confirmAccessRestored = isRestricted
+    ? window.confirm("Confirm you have resolved the Google CAPTCHA / access restriction in Chrome before resuming?")
+    : false;
+  if (isRestricted && !confirmAccessRestored) return;
   await runAssistedAction("Resuming session", async () => {
-    const res = await chrome.runtime.sendMessage({ type: MESSAGE_TYPES.ASSISTED_RESUME });
+    const res = await chrome.runtime.sendMessage({
+      type: MESSAGE_TYPES.ASSISTED_RESUME,
+      payload: { confirmAccessRestored },
+    });
     if (res?.session) renderAssistedSession(res.session);
     if (!res?.ok && res?.error) setBanner(astFeedbackEl, "error", res.error);
   });

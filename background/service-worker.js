@@ -470,7 +470,7 @@ export async function handleRuntimeMessage(message, _sender, chromeApi = globalT
       return sequentialAssistedRunner.pauseSession();
 
     case MESSAGE_TYPES.ASSISTED_RESUME:
-      return sequentialAssistedRunner.resumeSession();
+      return sequentialAssistedRunner.resumeSession(message.payload || {});
 
     case MESSAGE_TYPES.ASSISTED_STOP:
       return sequentialAssistedRunner.stopSession();

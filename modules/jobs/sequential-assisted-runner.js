@@ -9,7 +9,7 @@
  */
 
 import { verifyBrowserGeolocation } from "../location/geolocation-verifier.js";
-import { inspectGoogleSearchHtml } from "../location/google-location-verifier.js";
+import { inspectGoogleSearchHtml, SEARCH_PAGE_CLASSIFICATIONS } from "../location/google-location-verifier.js";
 import { GOOGLE_LOCATION_STATUSES, LOCATION_STATES } from "../location/location-state.js";
 import { normalizeDomain } from "../ranking/domain-matcher.js";
 import { parseGoogleSerpHtml } from "../ranking/organic-parser.js";
@@ -30,6 +30,15 @@ export const ASSISTED_STATES = Object.freeze({
   RECOVERY_REQUIRED: "Recovery required",
   COMPLETED: "Completed",
   STOPPED: "Stopped",
+});
+
+export const RESTRICTION_STATES = Object.freeze({
+  NOT_CHECKED: "Not checked",
+  NORMAL: "Normal",
+  VERIFICATION_REQUIRED: "Verification required",
+  SEARCH_RESTRICTED: "Search restricted",
+  AMBIGUOUS: "Ambiguous",
+  PAUSED: "Paused",
 });
 
 function normalizeSearchQueryText(q) {
@@ -124,7 +133,46 @@ export function createSequentialAssistedRunner({
   }
 
   let activeOperation = null;
+  let inFlightSheetWrite = false;
   const cancelledOperationIds = new Set();
+
+  function buildSearchDiagnostics({
+    tabId = null,
+    operationId = null,
+    pageUrl = "",
+    expectedKeyword = "",
+    classification = "",
+    reason = "",
+    evidenceCategory = "",
+    failedStage = "",
+  } = {}) {
+    let origin = "";
+    let pathname = "";
+    let detectedKeyword = "";
+    try {
+      if (pageUrl) {
+        const u = new URL(pageUrl);
+        origin = u.origin;
+        pathname = u.pathname;
+        detectedKeyword = u.searchParams.get("q") || "";
+      }
+    } catch {
+      // ignore invalid URL
+    }
+    return {
+      tabId,
+      operationId,
+      origin,
+      pathname,
+      expectedKeyword,
+      detectedKeyword,
+      classification,
+      reason,
+      evidenceCategory,
+      verifiedAt: new Date().toISOString(),
+      failedStage,
+    };
+  }
 
   async function withTimeout(promise, timeoutMs, label) {
     let timerId = null;
@@ -366,9 +414,13 @@ export function createSequentialAssistedRunner({
       session.tabId = numericTabId;
       session.tabUrl = tab.url;
       session.locationAppliedAt = new Date().toISOString();
+      session.lastVerifiedAt = gpsCheck.lastVerifiedAt || new Date().toISOString();
       session.debuggerAttached = gpsCheck.state !== LOCATION_STATES.DEBUGGER_DISCONNECTED;
       session.browserGpsStatus = gpsCheck.state;
       session.reportedCoords = gpsCheck.reportedCoords || null;
+      if (session.restrictionStatus !== RESTRICTION_STATES.SEARCH_RESTRICTED) {
+        session.restrictionStatus = RESTRICTION_STATES.VERIFICATION_REQUIRED;
+      }
       session.locationStatusLabel = gpsCheck.state === LOCATION_STATES.GPS_VERIFIED
         ? `GPS verified (${gpsCheck.reportedCoords?.latitude}, ${gpsCheck.reportedCoords?.longitude})`
         : gpsCheck.lastError || gpsCheck.state;
@@ -495,8 +547,13 @@ export function createSequentialAssistedRunner({
         tabId: hasAttachedTab ? locState.tabId : null,
         tabUrl: hasAttachedTab ? locState.tabUrl : null,
         locationAppliedAt: hasAttachedTab ? (locState.lastVerifiedAt || new Date().toISOString()) : null,
+        lastVerifiedAt: hasAttachedTab ? (locState.lastVerifiedAt || null) : null,
         debuggerAttached: hasAttachedTab,
         browserGpsStatus: hasAttachedTab ? locState.browserGpsStatus : LOCATION_STATES.NOT_CONFIGURED,
+        googleLocationStatus: GOOGLE_LOCATION_STATUSES.UNVERIFIED,
+        googleDetectedLocation: null,
+        googleLocationSource: null,
+        restrictionStatus: RESTRICTION_STATES.NOT_CHECKED,
         reportedCoords: hasAttachedTab ? locState.reportedCoords : null,
         searchDepth: depth,
         reportingDate: resolvedReportingDate,
@@ -586,6 +643,13 @@ export function createSequentialAssistedRunner({
     mode = "dry-run",
   } = {}) {
     return withActionLock("approveSheetUpdate", async (op) => {
+      if (inFlightSheetWrite) {
+        return {
+          ok: false,
+          busy: true,
+          error: "A previous Google Sheet write is still settling. Wait for it to complete before starting another write.",
+        };
+      }
       if (approved !== true) {
         return { ok: false, error: "Explicit user approval (approved: true) is required." };
       }
@@ -647,23 +711,29 @@ export function createSequentialAssistedRunner({
         return { ok: false, error: `Backup failed: ${bkpRes?.error || "Unknown error"}` };
       }
 
-      const execRes = await withTimeout(
-        sheetUpdater.executeApprovedUpdate({
-          clientId: session.clientId,
-          locationId: session.locationId,
-          job: { jobId: session.sessionId, clientId: session.clientId, locationId: session.locationId },
-          tasks: [targetTask],
-          approvedPreview: preview,
-          approvalConfirmation: true,
-          backupId: bkpRes.backup.backupId,
-          reportingDate: expectedDate,
-          explicitHeaderLabel: session.reusedDateColumnLabel || "",
-          mode,
-          dryRun: false,
-        }),
-        25000,
-        "Spreadsheet batch update"
-      );
+      let execRes;
+      inFlightSheetWrite = true;
+      try {
+        execRes = await withTimeout(
+          sheetUpdater.executeApprovedUpdate({
+            clientId: session.clientId,
+            locationId: session.locationId,
+            job: { jobId: session.sessionId, clientId: session.clientId, locationId: session.locationId },
+            tasks: [targetTask],
+            approvedPreview: preview,
+            approvalConfirmation: true,
+            backupId: bkpRes.backup.backupId,
+            reportingDate: expectedDate,
+            explicitHeaderLabel: session.reusedDateColumnLabel || "",
+            mode,
+            dryRun: false,
+          }),
+          25000,
+          "Spreadsheet batch update"
+        );
+      } finally {
+        inFlightSheetWrite = false;
+      }
 
       targetTask.sheetUpdateStatus = execRes?.ok
         ? `Updated row ${targetTask.rowPosition} in col ${preview.targetDateColumn}`
@@ -780,21 +850,33 @@ export function createSequentialAssistedRunner({
 
       session.browserGpsStatus = gpsCheck.state;
       session.reportedCoords = gpsCheck.reportedCoords || null;
+      session.lastVerifiedAt = gpsCheck.lastVerifiedAt || new Date().toISOString();
       if (gpsCheck.state !== LOCATION_STATES.GPS_VERIFIED) {
         session.status = ASSISTED_STATES.PAUSED;
         session.lastError = `[Stage: gps_verification] ${gpsCheck.lastError || `Browser GPS check returned '${gpsCheck.state}'.`}`;
         session.locationStatusLabel = session.lastError;
+        session.lastDiagnostics = buildSearchDiagnostics({
+          tabId: session.tabId,
+          operationId: op.operationId,
+          pageUrl: liveTab?.url || session.tabUrl || "",
+          expectedKeyword: currentTask.keyword,
+          classification: gpsCheck.permissionErrorCode || gpsCheck.state,
+          reason: session.lastError,
+          evidenceCategory: "geolocation_probe",
+          failedStage: "gps_verification",
+        });
         await saveSession(session);
-        return { ok: false, failedStage: "gps_verification", error: session.lastError, gpsCheck, session };
+        return { ok: false, failedStage: "gps_verification", diagnostics: session.lastDiagnostics, error: session.lastError, gpsCheck, session };
       }
 
-      // Stage: Read existing permitted search page DOM
+      // Stage: Read existing permitted search page DOM & document navigation timing
       let pageHtml = "";
       let pageUrl = liveTab?.url || "";
+      let navigationStartMs = null;
       try {
         const evalRes = await withTimeout(
           chromeApi.debugger.sendCommand({ tabId: session.tabId }, "Runtime.evaluate", {
-            expression: `({ html: document.documentElement ? document.documentElement.outerHTML : "", pageUrl: window.location.href })`,
+            expression: `({ html: document.documentElement ? document.documentElement.outerHTML : "", pageUrl: window.location.href, navigationStartMs: typeof performance !== "undefined" ? performance.timeOrigin : null })`,
             returnByValue: true,
           }),
           10000,
@@ -803,6 +885,7 @@ export function createSequentialAssistedRunner({
         await assertOperationStillValid(op, session.sessionId);
         pageHtml = evalRes?.result?.value?.html || "";
         pageUrl = evalRes?.result?.value?.pageUrl || pageUrl;
+        navigationStartMs = evalRes?.result?.value?.navigationStartMs ?? null;
       } catch (err) {
         if (err?.isCancelledOp) throw err;
         await assertOperationStillValid(op, session.sessionId);
@@ -811,6 +894,26 @@ export function createSequentialAssistedRunner({
         session.lastError = `[Stage: read_page] Failed reading Tab #${session.tabId}: ${err instanceof Error ? err.message : String(err)}`;
         await saveSession(session);
         return { ok: false, failedStage: "read_page", error: session.lastError, session };
+      }
+
+      // Stage: Freshness check — reject search documents loaded before GPS location override was applied
+      const appliedMs = session.locationAppliedAt ? Date.parse(session.locationAppliedAt) : NaN;
+      if (Number.isFinite(navigationStartMs) && Number.isFinite(appliedMs) && navigationStartMs + 500 < appliedMs) {
+        session.status = ASSISTED_STATES.PAUSED;
+        session.restrictionStatus = RESTRICTION_STATES.VERIFICATION_REQUIRED;
+        session.lastError = `[Stage: search_freshness] This Google Search page was loaded before the location override was applied. Refresh or re-run the search in Tab #${session.tabId}, then click 'Inspect Current Page'.`;
+        session.lastDiagnostics = buildSearchDiagnostics({
+          tabId: session.tabId,
+          operationId: op.operationId,
+          pageUrl,
+          expectedKeyword: currentTask.keyword,
+          classification: "Stale pre-location document",
+          reason: session.lastError,
+          evidenceCategory: "navigation_timing",
+          failedStage: "search_freshness",
+        });
+        await saveSession(session);
+        return { ok: false, failedStage: "search_freshness", diagnostics: session.lastDiagnostics, error: session.lastError, session };
       }
 
       // Stage: Verify Google search URL, domain, query identity, and pagination sequence
@@ -823,25 +926,65 @@ export function createSequentialAssistedRunner({
         accumulatedOrganicCount: session.checkedResults || 0,
       });
       if (!pageIdCheck.ok) {
+        session.lastDiagnostics = buildSearchDiagnostics({
+          tabId: session.tabId,
+          operationId: op.operationId,
+          pageUrl,
+          expectedKeyword: currentTask.keyword,
+          classification: pageIdCheck.blocked ? SEARCH_PAGE_CLASSIFICATIONS.CONFIRMED_CAPTCHA : SEARCH_PAGE_CLASSIFICATIONS.UNEXPECTED_PAGE,
+          reason: pageIdCheck.error,
+          evidenceCategory: "url_identity",
+          failedStage: "page_identity",
+        });
         if (pageIdCheck.blocked) {
           session.status = ASSISTED_STATES.CAPTCHA_PAUSED;
+          session.restrictionStatus = RESTRICTION_STATES.SEARCH_RESTRICTED;
           session.lastError = `[Stage: page_identity] ${pageIdCheck.error}`;
           await saveSession(session);
-          return { ok: false, failedStage: "page_identity", captchaPaused: true, error: session.lastError, session };
+          return { ok: false, failedStage: "page_identity", diagnostics: session.lastDiagnostics, captchaPaused: true, error: session.lastError, session };
         }
+        session.restrictionStatus = RESTRICTION_STATES.VERIFICATION_REQUIRED;
         session.lastError = `[Stage: page_identity] ${pageIdCheck.error}`;
         await saveSession(session);
-        return { ok: false, failedStage: "page_identity", error: session.lastError, session };
+        return { ok: false, failedStage: "page_identity", diagnostics: session.lastDiagnostics, error: session.lastError, session };
       }
 
       const parsed = parseGoogleSerpHtml({ html: pageHtml, pageUrl });
       if (parsed.blocked) {
-        session.status = ASSISTED_STATES.CAPTCHA_PAUSED;
-        session.lastError = `[Stage: captcha_check] ${parsed.blockReason || "CAPTCHA or unusual traffic detected."}`;
-        session.manualInstruction =
-          "Google displayed a CAPTCHA or traffic warning. No automatic retry will run. Preserve completed results; resolve access manually before resuming.";
+        const cls = parsed.classification || SEARCH_PAGE_CLASSIFICATIONS.CONFIRMED_CAPTCHA;
+        const isConfirmedRestriction =
+          cls === SEARCH_PAGE_CLASSIFICATIONS.CONFIRMED_CAPTCHA ||
+          cls === SEARCH_PAGE_CLASSIFICATIONS.CONFIRMED_RESTRICTION;
+        session.restrictionStatus = isConfirmedRestriction
+          ? RESTRICTION_STATES.SEARCH_RESTRICTED
+          : cls === SEARCH_PAGE_CLASSIFICATIONS.AMBIGUOUS
+            ? RESTRICTION_STATES.AMBIGUOUS
+            : RESTRICTION_STATES.VERIFICATION_REQUIRED;
+        session.status = isConfirmedRestriction ? ASSISTED_STATES.CAPTCHA_PAUSED : ASSISTED_STATES.PAUSED;
+        session.lastError = `[Stage: captcha_check] [${cls}] ${parsed.blockReason || "CAPTCHA or access restriction detected."}`;
+        session.lastDiagnostics = buildSearchDiagnostics({
+          tabId: session.tabId,
+          operationId: op.operationId,
+          pageUrl,
+          expectedKeyword: currentTask.keyword,
+          classification: cls,
+          reason: parsed.blockReason,
+          evidenceCategory: parsed.evidenceCategory || "dom_classification",
+          failedStage: "captcha_check",
+        });
+        session.manualInstruction = isConfirmedRestriction
+          ? "Google displayed a CAPTCHA or traffic warning. No automatic retry will run. Preserve completed results; resolve access manually before resuming."
+          : "Search page could not be verified as normal Google results. Check the tab and resolve any prompt/interstitial before retrying.";
         await saveSession(session);
-        return { ok: false, failedStage: "captcha_check", captchaPaused: true, error: session.lastError, session };
+        return {
+          ok: false,
+          failedStage: "captcha_check",
+          classification: cls,
+          diagnostics: session.lastDiagnostics,
+          captchaPaused: isConfirmedRestriction,
+          error: session.lastError,
+          session,
+        };
       }
 
       const googleFooter = inspectGoogleSearchHtml({
@@ -853,12 +996,31 @@ export function createSequentialAssistedRunner({
       });
       if (googleFooter.status !== GOOGLE_LOCATION_STATUSES.MATCHED || !googleFooter.strictRankingEligible) {
         session.status = ASSISTED_STATES.PAUSED;
+        session.restrictionStatus = RESTRICTION_STATES.VERIFICATION_REQUIRED;
+        session.googleLocationStatus = googleFooter.status;
+        session.googleDetectedLocation = googleFooter.detectedLocation || null;
+        session.googleLocationSource = googleFooter.locationSource || null;
         session.lastError = `[Stage: google_location] ${googleFooter.error || googleFooter.warning || "Google location mismatch/unavailable on search page."}`;
         session.locationStatusLabel = `${googleFooter.status}: ${session.lastError}`;
+        session.lastDiagnostics = buildSearchDiagnostics({
+          tabId: session.tabId,
+          operationId: op.operationId,
+          pageUrl,
+          expectedKeyword: currentTask.keyword,
+          classification: googleFooter.status,
+          reason: session.lastError,
+          evidenceCategory: "google_footer",
+          failedStage: "google_location",
+        });
         await saveSession(session);
-        return { ok: false, failedStage: "google_location", error: session.lastError, session };
+        return { ok: false, failedStage: "google_location", diagnostics: session.lastDiagnostics, error: session.lastError, session };
       }
 
+      session.restrictionStatus = RESTRICTION_STATES.NORMAL;
+      session.googleLocationStatus = GOOGLE_LOCATION_STATUSES.MATCHED;
+      session.googleDetectedLocation = googleFooter.detectedLocation;
+      session.googleLocationSource = googleFooter.locationSource;
+      session.lastDiagnostics = null;
       session.locationStatusLabel = `GPS verified / ${googleFooter.detectedLocation} (${googleFooter.locationSourceType})`;
       if (locationController?.recordLiveCheckVerification) {
         await locationController.recordLiveCheckVerification({
@@ -1041,17 +1203,33 @@ export function createSequentialAssistedRunner({
         return { ok: true, session };
       }
       session.status = ASSISTED_STATES.PAUSED;
+      if (session.restrictionStatus !== RESTRICTION_STATES.SEARCH_RESTRICTED) {
+        session.restrictionStatus = RESTRICTION_STATES.PAUSED;
+      }
       session.updatedAt = new Date().toISOString();
       await saveSession(session);
       return { ok: true, session };
     });
   }
 
-  async function resumeSession() {
+  async function resumeSession({ confirmAccessRestored = false } = {}) {
     return withActionLock("resumeSession", async (op) => {
       const session = await loadSession();
       if (!session) return { ok: false, error: "No active sequential assisted session." };
       op.sessionId = session.sessionId;
+      if (
+        (session.status === ASSISTED_STATES.CAPTCHA_PAUSED ||
+          session.restrictionStatus === RESTRICTION_STATES.SEARCH_RESTRICTED) &&
+        confirmAccessRestored !== true
+      ) {
+        return {
+          ok: false,
+          restrictionActive: true,
+          error:
+            "Search restriction is still active. Resolve the Google CAPTCHA or access gate in Chrome first, then confirm access is restored before resuming.",
+          session,
+        };
+      }
       if (session.tabId === null || session.tabId === undefined) {
         session.status = ASSISTED_STATES.AWAITING_TAB;
         await saveSession(session);
@@ -1075,6 +1253,9 @@ export function createSequentialAssistedRunner({
       session.status = ASSISTED_STATES.AWAITING_USER_SEARCH;
       session.browserGpsStatus = gpsCheck.state;
       session.reportedCoords = gpsCheck.reportedCoords || null;
+      session.lastVerifiedAt = gpsCheck.lastVerifiedAt || new Date().toISOString();
+      // Never mark Normal from GPS alone; require fresh page inspection
+      session.restrictionStatus = RESTRICTION_STATES.VERIFICATION_REQUIRED;
       session.lastError = null;
       session.locationStatusLabel = `GPS verified (${gpsCheck.reportedCoords?.latitude}, ${gpsCheck.reportedCoords?.longitude})`;
       session.updatedAt = new Date().toISOString();
@@ -1085,8 +1266,8 @@ export function createSequentialAssistedRunner({
 
   // Lock-free safe cancellation & recovery so Stop always works even when an operation is stuck
   async function stopSession() {
-    if (activeOperation && activeOperation.type === "approveSheetUpdate") {
-      activeOperation.cancelled = true;
+    if (inFlightSheetWrite || (activeOperation && activeOperation.type === "approveSheetUpdate")) {
+      if (activeOperation) activeOperation.cancelled = true;
       return {
         ok: false,
         busy: true,

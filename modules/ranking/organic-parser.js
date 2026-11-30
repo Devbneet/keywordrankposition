@@ -4,7 +4,7 @@
  * related searches, internal Google links, and nested sitelinks.
  */
 
-import { detectGoogleBlock } from "../location/google-location-verifier.js";
+import { classifySearchPageAccess, SEARCH_PAGE_CLASSIFICATIONS } from "../location/google-location-verifier.js";
 import { normalizeUrlForDedupe } from "./domain-matcher.js";
 
 const IGNORED_GOOGLE_HOSTS = new Set([
@@ -82,7 +82,12 @@ function isIgnoredUrl(url) {
     }
     const host = parsed.hostname.toLowerCase().replace(/^www\./, "");
     if (!host) return true;
-    if (IGNORED_GOOGLE_HOSTS.has(host) || host.endsWith(".google.com") || host.includes(".google.")) {
+    if (
+      IGNORED_GOOGLE_HOSTS.has(host) ||
+      host.endsWith(".google.com") ||
+      host.includes(".google.") ||
+      host.includes("seoquake.com")
+    ) {
       return true;
     }
     if (parsed.pathname.includes("/aclk")) {
@@ -148,6 +153,15 @@ function isExcludedContainer(tag, attrs) {
     attrid === "sge" ||
     attrs["data-sge"] !== undefined ||
     aria.includes("ai overview")
+  ) {
+    return true;
+  }
+  // Third-party browser extension overlays (e.g., SEOquake)
+  if (
+    id.includes("seoquake") ||
+    cls.includes(" seoquake") ||
+    cls.includes(" sq-") ||
+    attrs["data-seoquake"] !== undefined
   ) {
     return true;
   }
@@ -223,12 +237,14 @@ export function parseGoogleSerpHtml({ html, pageUrl = "https://www.google.com/se
     };
   }
 
-  const blockReason = detectGoogleBlock({ html, pageUrl });
-  if (blockReason) {
+  const access = classifySearchPageAccess({ html, pageUrl });
+  if (access.blocked) {
     return {
       ok: false,
       blocked: true,
-      blockReason,
+      classification: access.classification,
+      evidenceCategory: access.evidenceCategory,
+      blockReason: access.reason,
       parsingError: null,
       results: [],
       nextPageUrl: null,
@@ -380,6 +396,8 @@ export function parseGoogleSerpHtml({ html, pageUrl = "https://www.google.com/se
   return {
     ok: true,
     blocked: false,
+    classification: SEARCH_PAGE_CLASSIFICATIONS.NORMAL_RESULTS,
+    evidenceCategory: access.evidenceCategory,
     parsingError: null,
     results,
     nextPageUrl,

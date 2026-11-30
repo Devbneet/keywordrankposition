@@ -92,6 +92,15 @@ function buildGeolocationProbeExpression(timeoutMs) {
         error: "Site-level geolocation permission is blocked for " + window.location.origin + " in Chrome. Open Site settings for " + window.location.origin + ", set Location to Allow, then reapply and retest.",
       };
     }
+    if (typeof document !== "undefined" && document.visibilityState === "hidden") {
+      return {
+        ok: false,
+        code: "TAB_NOT_VISIBLE",
+        permissionStatus,
+        pageOrigin: window.location.origin,
+        error: "Google Search tab is in the background (visibilityState=hidden). Activate that tab in Chrome, then retry GPS verification.",
+      };
+    }
     return await new Promise((resolve) => {
       navigator.geolocation.getCurrentPosition(
         (pos) => resolve({
@@ -136,6 +145,27 @@ export async function verifyBrowserGeolocation({
   timeoutMs = 10000,
 }) {
   const checkedAt = new Date().toISOString();
+
+  if (chromeApi?.tabs?.get) {
+    const tab = await chromeApi.tabs.get(tabId).catch(() => null);
+    if (tab && tab.active === false) {
+      return {
+        state: LOCATION_STATES.VERIFICATION_FAILED,
+        permissionStatus: "unknown",
+        permissionErrorCode: "TAB_NOT_VISIBLE",
+        reportedCoords: null,
+        latitudeDelta: null,
+        longitudeDelta: null,
+        lastVerifiedAt: checkedAt,
+        lastError: `Dedicated Tab #${tabId} is in the background. Switch to / activate Tab #${tabId} in Chrome so it is visible, then click Resume or Inspect Current Page.`,
+        recoverySteps: [
+          `Click on Tab #${tabId} in Chrome to bring it to the foreground.`,
+          "Return to the Dashboard and click Resume or Inspect Current Page.",
+        ],
+        limitationNote: BROWSER_GPS_LIMITATION_NOTE,
+      };
+    }
+  }
 
   let evalResponse;
   const boundedTimeoutMs = Math.max(2000, (Number(timeoutMs) || 10000) + 2500);

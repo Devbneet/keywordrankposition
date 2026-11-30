@@ -12,14 +12,30 @@ import {
 export const GOOGLE_LOCATION_LIMITATION_NOTE =
   "A device-based city match on Google's location footer indicates Google's displayed region only and does not prove exact coordinate-level GPS ranking accuracy.";
 
-const BLOCK_INDICATORS = [
+export const SEARCH_PAGE_CLASSIFICATIONS = {
+  NORMAL_RESULTS: "Normal search results",
+  CONFIRMED_CAPTCHA: "Confirmed CAPTCHA challenge",
+  CONFIRMED_RESTRICTION: "Confirmed access restriction",
+  CONSENT_INTERSTITIAL: "Consent or interstitial page",
+  UNEXPECTED_PAGE: "Unexpected page",
+  AMBIGUOUS: "Ambiguous or insufficient evidence",
+};
+
+const VISIBLE_BLOCK_PHRASES = [
+  "our systems have detected unusual traffic from your computer network",
   "unusual traffic from your computer network",
-  "our systems have detected unusual traffic",
-  "/sorry/index",
-  "g-recaptcha",
-  "captcha-form",
   "detected unusual traffic",
+  "to continue, please type the characters below",
+  "this page checks to see if it's really you sending the requests",
 ];
+
+function stripNonVisibleSections(html) {
+  return String(html || "")
+    .replace(/<!--[\s\S]*?-->/g, " ")
+    .replace(/<script[\s\S]*?<\/script>/gi, " ")
+    .replace(/<style[\s\S]*?<\/style>/gi, " ")
+    .replace(/<noscript[\s\S]*?<\/noscript>/gi, " ");
+}
 
 function escapeRegExp(text) {
   return String(text).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -48,19 +64,179 @@ export function buildGoogleLocationCheckUrl({
   return `https://www.${domain.replace(/^www\./, "")}/search?q=local+services&hl=${hl}&gl=${gl}`;
 }
 
-export function detectGoogleBlock({ html = "", pageUrl = "" } = {}) {
-  const lowerUrl = String(pageUrl || "").toLowerCase();
-  if (lowerUrl.includes("/sorry/")) {
-    return "Google returned a /sorry/ verification page.";
-  }
+export function classifySearchPageAccess({ html = "", pageUrl = "" } = {}) {
+  let origin = "";
+  let pathname = "";
+  let hostname = "";
+  let detectedKeyword = "";
 
-  const lowerHtml = String(html || "").toLowerCase();
-  for (const indicator of BLOCK_INDICATORS) {
-    if (lowerHtml.includes(indicator)) {
-      return `Google CAPTCHA or access restriction detected (${indicator}).`;
+  if (pageUrl) {
+    try {
+      const parsed = new URL(pageUrl);
+      origin = parsed.origin;
+      pathname = parsed.pathname.toLowerCase();
+      hostname = parsed.hostname.toLowerCase();
+      detectedKeyword = parsed.searchParams.get("q") || "";
+    } catch {
+      return {
+        classification: SEARCH_PAGE_CLASSIFICATIONS.UNEXPECTED_PAGE,
+        eligibleForRanking: false,
+        blocked: true,
+        reason: `Invalid page URL '${pageUrl}'.`,
+        evidenceCategory: "url_parse",
+        origin,
+        pathname,
+        detectedKeyword,
+      };
     }
   }
-  return null;
+
+  if (pathname.startsWith("/sorry")) {
+    return {
+      classification: SEARCH_PAGE_CLASSIFICATIONS.CONFIRMED_CAPTCHA,
+      eligibleForRanking: false,
+      blocked: true,
+      reason: "Google returned a /sorry/ verification page.",
+      evidenceCategory: "url_pathname",
+      origin,
+      pathname,
+      detectedKeyword,
+    };
+  }
+
+  if (hostname.startsWith("consent.google.") || pathname.startsWith("/consent")) {
+    return {
+      classification: SEARCH_PAGE_CLASSIFICATIONS.CONSENT_INTERSTITIAL,
+      eligibleForRanking: false,
+      blocked: true,
+      reason: "Google displayed a consent interstitial page instead of search results.",
+      evidenceCategory: "url_pathname",
+      origin,
+      pathname,
+      detectedKeyword,
+    };
+  }
+
+  if (pageUrl && !pathname.startsWith("/search")) {
+    return {
+      classification: SEARCH_PAGE_CLASSIFICATIONS.UNEXPECTED_PAGE,
+      eligibleForRanking: false,
+      blocked: true,
+      reason: `Unexpected page pathname '${pathname || "/"}' (expected '/search').`,
+      evidenceCategory: "url_pathname",
+      origin,
+      pathname,
+      detectedKeyword,
+    };
+  }
+
+  const visibleHtml = stripNonVisibleSections(html);
+  const lowerVisibleHtml = visibleHtml.toLowerCase();
+  const visibleText = stripTags(visibleHtml).toLowerCase();
+
+  const hasCaptchaForm =
+    /<form[^>]+id=["']captcha-form["']/i.test(visibleHtml) ||
+    /<form[^>]+action=["'][^"']*\/sorry\/index/i.test(visibleHtml);
+  const hasVisibleRecaptcha =
+    /<div[^>]+class=["'][^"']*\bg-recaptcha\b[^"']*["']/i.test(visibleHtml) ||
+    /<iframe[^>]+src=["'][^"']*recaptcha\/api2/i.test(visibleHtml);
+  const matchedVisiblePhrase = VISIBLE_BLOCK_PHRASES.find((phrase) => visibleText.includes(phrase)) || null;
+
+  const hasSerpStructure =
+    /\bid=["'](?:search|rso|Wprf1b|swml)["']/i.test(visibleHtml) ||
+    /\bclass=["'][^"']*\b(?:yuRUbf|MjjYud|g|Q8LRLc)\b/i.test(visibleHtml) ||
+    /<a\b[^>]*href=["'][^"']+["'][^>]*>[\s\S]*?<h3\b/i.test(visibleHtml);
+
+  const hasConsentCopy =
+    !hasSerpStructure &&
+    (visibleText.includes("before you continue to google") ||
+      (visibleText.includes("accept all") && visibleText.includes("reject all")));
+
+  if (hasConsentCopy) {
+    return {
+      classification: SEARCH_PAGE_CLASSIFICATIONS.CONSENT_INTERSTITIAL,
+      eligibleForRanking: false,
+      blocked: true,
+      reason: "Google consent interstitial detected in visible page content.",
+      evidenceCategory: "visible_consent_dom",
+      origin,
+      pathname,
+      detectedKeyword,
+    };
+  }
+
+  if (hasCaptchaForm || (hasVisibleRecaptcha && !hasSerpStructure)) {
+    return {
+      classification: SEARCH_PAGE_CLASSIFICATIONS.CONFIRMED_CAPTCHA,
+      eligibleForRanking: false,
+      blocked: true,
+      reason: hasCaptchaForm
+        ? "Confirmed Google CAPTCHA challenge form detected in visible DOM."
+        : "Confirmed reCAPTCHA challenge widget detected without search results.",
+      evidenceCategory: "visible_captcha_dom",
+      origin,
+      pathname,
+      detectedKeyword,
+    };
+  }
+
+  if (matchedVisiblePhrase && !hasSerpStructure) {
+    return {
+      classification: SEARCH_PAGE_CLASSIFICATIONS.CONFIRMED_RESTRICTION,
+      eligibleForRanking: false,
+      blocked: true,
+      reason: `Confirmed Google access restriction detected in visible text (${matchedVisiblePhrase}).`,
+      evidenceCategory: "visible_restriction_text",
+      origin,
+      pathname,
+      detectedKeyword,
+    };
+  }
+
+  if (matchedVisiblePhrase && hasSerpStructure) {
+    return {
+      classification: SEARCH_PAGE_CLASSIFICATIONS.AMBIGUOUS,
+      eligibleForRanking: false,
+      blocked: true,
+      reason: `Ambiguous page: restriction text (${matchedVisiblePhrase}) appeared alongside SERP elements.`,
+      evidenceCategory: "conflicting_signals",
+      origin,
+      pathname,
+      detectedKeyword,
+    };
+  }
+
+  if (!hasSerpStructure) {
+    const emptyOrUnknown = !visibleText;
+    return {
+      classification: SEARCH_PAGE_CLASSIFICATIONS.AMBIGUOUS,
+      eligibleForRanking: false,
+      blocked: true,
+      reason: emptyOrUnknown
+        ? "Empty or unreadable search page content."
+        : "Page lacks recognizable Google Search result structure.",
+      evidenceCategory: "missing_serp_structure",
+      origin,
+      pathname,
+      detectedKeyword,
+    };
+  }
+
+  return {
+    classification: SEARCH_PAGE_CLASSIFICATIONS.NORMAL_RESULTS,
+    eligibleForRanking: true,
+    blocked: false,
+    reason: null,
+    evidenceCategory: "serp_dom",
+    origin,
+    pathname,
+    detectedKeyword,
+  };
+}
+
+export function detectGoogleBlock({ html = "", pageUrl = "" } = {}) {
+  const res = classifySearchPageAccess({ html, pageUrl });
+  return res.blocked ? res.reason : null;
 }
 
 function classifyLocationSource(rawText) {
