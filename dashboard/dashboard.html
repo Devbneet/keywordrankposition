@@ -592,19 +592,21 @@
             <section class="card">
               <div class="card-header">
                 <div>
-                  <h2>Unified Ranking Workflow</h2>
-                  <p class="muted">Follow Steps 1–12 in order: Select Client &rarr; Location &rarr; Verify GPS/Google &rarr; Bulk Job &rarr; Google Sheet Preview/Backup/Update.</p>
+                  <h2>Ranking Workflow (GS Location Changer)</h2>
+                  <p class="muted">Configure location in GS Location Changer &rarr; Load Keywords &rarr; Select Google Search Tab &rarr; Inspect 1 Keyword at a Time &rarr; Preview Google Sheet.</p>
                 </div>
               </div>
               <div class="workflow-strip">
-                <div class="workflow-step-chip"><strong>1–3.</strong> Client, Location &amp; Keywords</div>
-                <div class="workflow-step-chip"><strong>4–5.</strong> Verify GPS &amp; Google Location</div>
-                <div class="workflow-step-chip"><strong>6–8.</strong> Start Bulk Job &amp; Review</div>
-                <div class="workflow-step-chip"><strong>9–12.</strong> Preview, Backup &amp; Sheet Update</div>
+                <div class="workflow-step-chip"><strong>1.</strong> Client, Location &amp; Keywords</div>
+                <div class="workflow-step-chip"><strong>2.</strong> Set Location in GS Location Changer</div>
+                <div class="workflow-step-chip"><strong>3.</strong> Select Tab &amp; Inspect Results</div>
+                <div class="workflow-step-chip"><strong>4.</strong> Preview &amp; Update Google Sheet</div>
               </div>
             </section>
 
-            <section class="card location-card">
+            <details id="legacy-location-details" class="card" style="margin-bottom: 16px;">
+              <summary style="cursor: pointer; font-weight: 600; padding: 4px 0;">Legacy GPS &amp; Chrome Debugger Tools (Hidden — Location managed via GS Location Changer)</summary>
+              <section class="location-card" style="margin-top: 12px;">
               <div class="card-header">
                 <div>
                   <h2>Location &amp; Google Search Verification</h2>
@@ -678,6 +680,7 @@
                 </div>
               </div>
             </section>
+            </details>
 
             <section class="card bulk-card">
               <div class="card-header">
@@ -735,13 +738,17 @@
               <div id="assisted-workflow-panel" class="status-panel" style="margin-top: 16px;">
                 <div class="card-header" style="margin-bottom: 8px;">
                   <div>
-                    <h3>Sequential Assisted Workflow (1 Keyword at a Time)</h3>
-                    <p class="muted">Select an open Google Search tab or start a session, search manually on Google, then inspect each page (up to 50 organic results).</p>
+                    <h3>Sequential Assisted Ranking (1 Keyword at a Time)</h3>
+                    <p class="muted">Set your target location in GS Location Changer, select your open Google Search tab, then inspect each page (up to 50 organic results).</p>
                   </div>
                   <span id="ast-status-pill" class="pill pill-neutral">Idle</span>
                 </div>
                 <div class="actions" style="margin: 8px 0; flex-wrap: wrap;">
-                  <select id="ast-tab-select" class="inline-input" style="min-width: 260px; flex: 1;">
+                  <select id="ast-location-select" class="inline-input" style="min-width: 200px;">
+                    <option value="">Select client location...</option>
+                  </select>
+                  <button id="btn-ast-load-sheets" class="btn-outline btn-compact" type="button">Load from Google Sheets</button>
+                  <select id="ast-tab-select" class="inline-input" style="min-width: 240px; flex: 1;">
                     <option value="">Select an open Chrome Google Search tab...</option>
                   </select>
                   <button id="btn-ast-refresh-tabs" class="btn-outline btn-compact" type="button">Refresh Tabs</button>
@@ -753,8 +760,10 @@
                   <div class="summary-chip"><span class="summary-label">Organic Checked</span><span id="ast-checked-count" class="summary-val">0 / 50</span></div>
                   <div class="summary-chip"><span class="summary-label">Ranking Position</span><span id="ast-rank-pos" class="summary-val">-</span></div>
                   <div class="summary-chip"><span class="summary-label">Ranking URL</span><span id="ast-rank-url" class="summary-val">-</span></div>
-                  <div class="summary-chip"><span class="summary-label">Location Status</span><span id="ast-loc-status" class="summary-val">-</span></div>
-                  <div class="summary-chip"><span class="summary-label">Attached Tab / Debugger</span><span id="ast-tab-info" class="summary-val">No tab attached</span></div>
+                  <div class="summary-chip"><span class="summary-label">Expected Location</span><span id="ast-expected-loc" class="summary-val">-</span></div>
+                  <div class="summary-chip"><span class="summary-label">Google Displayed Location</span><span id="ast-google-loc" class="summary-val">-</span></div>
+                  <div class="summary-chip"><span class="summary-label">Location Source / Status</span><span id="ast-loc-status" class="summary-val">External (GS Location Changer)</span></div>
+                  <div class="summary-chip"><span class="summary-label">Selected Search Tab</span><span id="ast-tab-info" class="summary-val">No tab selected</span></div>
                   <div class="summary-chip"><span class="summary-label">Current Operation</span><span id="ast-operation-status" class="summary-val">Idle</span></div>
                   <div class="summary-chip"><span class="summary-label">Search Access / Gate</span><span id="ast-restriction-status" class="summary-val">Not checked</span></div>
                   <div class="summary-chip"><span class="summary-label">Google Sheets</span><span id="ast-sheet-status" class="summary-val">-</span></div>

@@ -178,6 +178,8 @@ const bulkRetryBtn = document.getElementById("btn-bulk-retry");
 const bulkExportBtn = document.getElementById("btn-bulk-export");
 const bulkClearBtn = document.getElementById("btn-bulk-clear");
 const astStatusPillEl = document.getElementById("ast-status-pill");
+const astLocationSelect = document.getElementById("ast-location-select");
+const astLoadSheetsBtn = document.getElementById("btn-ast-load-sheets");
 const astTabSelect = document.getElementById("ast-tab-select");
 const astRefreshTabsBtn = document.getElementById("btn-ast-refresh-tabs");
 const astAttachTabBtn = document.getElementById("btn-ast-attach-tab");
@@ -186,6 +188,8 @@ const astCurrentPageEl = document.getElementById("ast-current-page");
 const astCheckedCountEl = document.getElementById("ast-checked-count");
 const astRankPosEl = document.getElementById("ast-rank-pos");
 const astRankUrlEl = document.getElementById("ast-rank-url");
+const astExpectedLocEl = document.getElementById("ast-expected-loc");
+const astGoogleLocEl = document.getElementById("ast-google-loc");
 const astLocStatusEl = document.getElementById("ast-loc-status");
 const astTabInfoEl = document.getElementById("ast-tab-info");
 const astOperationStatusEl = document.getElementById("ast-operation-status");
@@ -375,17 +379,17 @@ function renderLocationState(state, { populateInputs = false } = {}) {
       language: ws.selectedLocation.language,
       googleDomain: ws.selectedLocation.googleDomain,
     } : null));
-  const effectiveReportedCoords = useAssistedContext ? (ast?.reportedCoords || null) : (state?.reportedCoords || null);
+  const effectiveReportedCoords = useAssistedContext ? null : (state?.reportedCoords || null);
   const effectiveBrowserGpsStatus = useAssistedContext
-    ? (ast?.browserGpsStatus || LOCATION_STATES.NOT_CONFIGURED)
+    ? (ast?.browserGpsStatus || "External (GS Location Changer)")
     : (state?.browserGpsStatus || LOCATION_STATES.NOT_CONFIGURED);
   const effectiveGoogleStatus = useAssistedContext
     ? (ast?.googleLocationStatus || GOOGLE_LOCATION_STATUSES.UNVERIFIED)
     : (state?.googleLocationStatus || GOOGLE_LOCATION_STATUSES.UNVERIFIED);
-  const effectiveGoogleDetected = useAssistedContext ? (ast?.googleDetectedLocation || "-") : (state?.googleDetectedLocation || "-");
-  const effectiveGoogleSource = useAssistedContext ? (ast?.googleLocationSource || "-") : (state?.googleLocationSource || "-");
+  const effectiveGoogleDetected = useAssistedContext ? (ast?.googleDisplayedLocation || "-") : (state?.googleDetectedLocation || "-");
+  const effectiveGoogleSource = useAssistedContext ? (ast?.googleLocationSource || "External (GS Location Changer)") : (state?.googleLocationSource || "-");
   const effectiveTabId = useAssistedContext ? (ast?.tabId ?? null) : (state?.tabId ?? null);
-  const effectiveLastVerified = useAssistedContext ? (ast?.lastVerifiedAt || ast?.locationAppliedAt || null) : (state?.lastVerifiedAt || null);
+  const effectiveLastVerified = useAssistedContext ? (ast?.lastVerifiedAt || null) : (state?.lastVerifiedAt || null);
 
   if (locOwnerLabelEl) {
     locOwnerLabelEl.textContent = useAssistedContext
@@ -416,9 +420,9 @@ function renderLocationState(state, { populateInputs = false } = {}) {
   let s = useAssistedContext
     ? (effectiveGoogleStatus === GOOGLE_LOCATION_STATUSES.MATCHED
       ? LOCATION_STATES.GOOGLE_MATCHED
-      : hasReportedCoords
-        ? LOCATION_STATES.GPS_VERIFIED
-        : effectiveBrowserGpsStatus)
+      : effectiveTabId !== null
+        ? "External (GS Location Changer)"
+        : LOCATION_STATES.NOT_CONFIGURED)
     : (state?.state || LOCATION_STATES.NOT_CONFIGURED);
   if (s === LOCATION_STATES.GPS_VERIFIED && !hasReportedCoords) {
     s = LOCATION_STATES.GPS_APPLIED;
@@ -566,6 +570,16 @@ function applyWorkspaceToSharedInputs(workspace) {
     return;
   }
   rankDomainInput.value = client.websiteDomain || "";
+  if (astLocationSelect) {
+    astLocationSelect.replaceChildren(new Option("Select client location...", ""));
+    for (const l of workspace.locations || []) {
+      const label = [l.locationName, l.stateRegion || l.state, l.country].filter(Boolean).join(", ");
+      astLocationSelect.appendChild(new Option(label, l.locationId));
+    }
+    if (workspace.selectedLocation?.locationId) {
+      astLocationSelect.value = workspace.selectedLocation.locationId;
+    }
+  }
   if (workspace.selectedLocation) {
     const l = workspace.selectedLocation;
     if (
@@ -937,8 +951,10 @@ function renderAssistedSession(session) {
     astCheckedCountEl.textContent = "0 / 50";
     astRankPosEl.textContent = "-";
     astRankUrlEl.textContent = "-";
-    astLocStatusEl.textContent = "-";
-    if (astTabInfoEl) astTabInfoEl.textContent = "No tab attached";
+    if (astExpectedLocEl) astExpectedLocEl.textContent = "-";
+    if (astGoogleLocEl) astGoogleLocEl.textContent = "-";
+    astLocStatusEl.textContent = "External (GS Location Changer)";
+    if (astTabInfoEl) astTabInfoEl.textContent = "No tab selected";
     if (astRestrictionStatusEl) astRestrictionStatusEl.textContent = "Not checked";
     astSheetStatusEl.textContent = "-";
     if (astPreviewStatusEl) astPreviewStatusEl.textContent = "None";
@@ -984,11 +1000,15 @@ function renderAssistedSession(session) {
   astCheckedCountEl.textContent = `${session.checkedResults || 0} / ${session.searchDepth || 50}`;
   astRankPosEl.textContent = typeof session.currentPosition === "number" ? `#${session.currentPosition}` : "-";
   astRankUrlEl.textContent = session.currentRankingUrl || "-";
-  astLocStatusEl.textContent = session.locationStatusLabel || "-";
+  if (astExpectedLocEl) astExpectedLocEl.textContent = session.expectedLocation || "-";
+  if (astGoogleLocEl) {
+    astGoogleLocEl.textContent = session.googleDisplayedLocation
+      ? `${session.googleDisplayedLocation} (${session.googleLocationStatus || "Unverified"})`
+      : "Not inspected yet";
+  }
+  astLocStatusEl.textContent = session.locationStatusLabel || "External (GS Location Changer)";
   if (astTabInfoEl) {
-    astTabInfoEl.textContent = session.tabId
-      ? `Tab #${session.tabId} (${session.debuggerAttached ? "Debugger attached" : "Debugger detached"})`
-      : "No tab attached";
+    astTabInfoEl.textContent = session.tabId ? `Tab #${session.tabId}` : "No tab selected";
   }
   if (astRestrictionStatusEl) {
     astRestrictionStatusEl.textContent = session.restrictionStatus || "Not checked";
@@ -1022,6 +1042,9 @@ function renderAssistedSession(session) {
   renderLocationState(latestLocationState, { populateInputs: false });
 }
 
+astLoadSheetsBtn?.addEventListener("click", () => {
+  bulkImportSheetsBtn?.click();
+});
 astRefreshTabsBtn?.addEventListener("click", async () => {
   await refreshAssistedTabs();
 });
@@ -1045,7 +1068,7 @@ astStartBtn?.addEventListener("click", async () => {
       type: MESSAGE_TYPES.ASSISTED_START,
       payload: {
         clientId: ws?.client?.clientId || null,
-        locationId: ws?.selectedLocation?.locationId || null,
+        locationId: astLocationSelect?.value || ws?.selectedLocation?.locationId || null,
         tabId: astTabSelect?.value ? Number(astTabSelect.value) : null,
         keywords: entries,
         searchDepth: Math.min(50, Number(rankDepthSelect.value) || 50),

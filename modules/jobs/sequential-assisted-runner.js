@@ -1,16 +1,16 @@
 /**
  * Sequential Assisted Ranking Workflow (1 keyword at a time on 1 dedicated tab).
- * Separates session preparation from live ranking verification:
- * - startSession prepares the keyword queue & location config without initiating any Google search.
- * - attachSearchTab lets the user select an existing Google Search tab & attach debugger/GPS override.
- * - inspectCurrentTabPage validates tab, debugger, query identity, pagination order, fresh GPS,
- *   and Google location footer on the currently loaded page, stopping on match or CAPTCHA.
- * - Spreadsheet updates default to Dry-Run Preview Only and require explicit approval bound to planFingerprint.
+ * Simplified GS Location Changer Integration:
+ * - Location & GPS are managed externally by GS Location Changer.
+ * - startSession prepares the keyword queue & expected client location for reporting.
+ * - attachSearchTab binds one user-selected Google Search tab (no Chrome debugger, no GPS override).
+ * - inspectCurrentTabPage reads the permitted search page via the content script (chrome.tabs.sendMessage),
+ *   validates domain/query/pagination/restrictions, checks Google's displayed location footer for conflicts,
+ *   calculates organic ranking, persists immediately, and prepares a dry-run Google Sheet preview.
  */
 
-import { verifyBrowserGeolocation } from "../location/geolocation-verifier.js";
 import { inspectGoogleSearchHtml, SEARCH_PAGE_CLASSIFICATIONS } from "../location/google-location-verifier.js";
-import { GOOGLE_LOCATION_STATUSES, LOCATION_STATES } from "../location/location-state.js";
+import { GOOGLE_LOCATION_STATUSES } from "../location/location-state.js";
 import { normalizeDomain } from "../ranking/domain-matcher.js";
 import { parseGoogleSerpHtml } from "../ranking/organic-parser.js";
 import { calculateOrganicRanking } from "../ranking/ranking-calculator.js";
@@ -121,7 +121,6 @@ function validateGoogleSearchPageIdentity({
 export function createSequentialAssistedRunner({
   chromeApi = globalThis.chrome,
   storageClient,
-  locationController,
   clientStorage,
   historyStorage = null,
   sheetUpdater = null,
@@ -214,7 +213,6 @@ export function createSequentialAssistedRunner({
     if (activeOperation) {
       const elapsed = Date.now() - activeOperation.startedAt;
       if (elapsed > (activeOperation.timeoutMs || 25000)) {
-        // Reclaim stale timed-out operation lock safely
         activeOperation.cancelled = true;
         cancelledOperationIds.add(activeOperation.operationId);
         activeOperation = null;
@@ -273,11 +271,57 @@ export function createSequentialAssistedRunner({
     return { ok: true, session: payload };
   }
 
+  async function readSerpPageFromTab(tabId) {
+    if (typeof chromeApi?.tabs?.sendMessage === "function") {
+      try {
+        const resp = await withTimeout(
+          chromeApi.tabs.sendMessage(tabId, { type: "DM_READ_SERP_PAGE" }),
+          8000,
+          "Content script SERP read"
+        );
+        if (!resp || resp.ok === false) {
+          throw new Error(resp?.error || "Content script failed reading search page.");
+        }
+        return {
+          html: resp.html || "",
+          pageUrl: resp.pageUrl || "",
+          navigationStartMs: resp.navigationStartMs ?? null,
+        };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (/receiving end does not exist|could not establish connection/i.test(msg)) {
+          throw new Error(
+            `Content script is not active on Tab #${tabId}. Refresh that Google Search tab once in Chrome, then click 'Inspect Current Page'.`
+          );
+        }
+        throw err;
+      }
+    }
+
+    // Legacy test mock fallback only when chrome.tabs.sendMessage is absent
+    if (typeof chromeApi?.debugger?.sendCommand === "function") {
+      const evalRes = await withTimeout(
+        chromeApi.debugger.sendCommand({ tabId }, "Runtime.evaluate", {
+          expression: `({ html: document.documentElement ? document.documentElement.outerHTML : "", pageUrl: window.location.href })`,
+          returnByValue: true,
+        }),
+        8000,
+        "SERP DOM evaluation"
+      );
+      return {
+        html: evalRes?.result?.value?.html || "",
+        pageUrl: evalRes?.result?.value?.pageUrl || "",
+        navigationStartMs: evalRes?.result?.value?.navigationStartMs ?? null,
+      };
+    }
+
+    throw new Error("chrome.tabs.sendMessage is unavailable to read the Google Search tab.");
+  }
+
   async function getStatus() {
     const session = await loadSession();
     if (!session) return { ok: true, session: null, activeOperation: activeOperation ? { ...activeOperation } : null };
 
-    // Recover cleanly if a previous service-worker session left stale activeOperation metadata
     let mutated = false;
     if (!activeOperation && session.activeOperation) {
       session.activeOperation = null;
@@ -291,26 +335,15 @@ export function createSequentialAssistedRunner({
       mutated = true;
     }
 
-    // Revalidate tracked tab existence and debugger attachment on status read / reload
     if (session.tabId !== null && session.tabId !== undefined && chromeApi?.tabs?.get) {
       try {
         const tab = await withTimeout(chromeApi.tabs.get(session.tabId), 4000, "Tab lookup");
         session.tabUrl = tab?.url || session.tabUrl;
       } catch {
         session.tabId = null;
-        session.debuggerAttached = false;
         if (session.status === ASSISTED_STATES.AWAITING_USER_SEARCH) {
           session.status = ASSISTED_STATES.PAUSED;
-          session.lastError = "Tracked search tab was closed. Attach an eligible Google Search tab and click Resume.";
-          mutated = true;
-        }
-      }
-      if (session.tabId !== null && chromeApi?.debugger?.getTargets) {
-        const targets = await withTimeout(chromeApi.debugger.getTargets(), 4000, "Debugger targets")
-          .catch(() => []);
-        const attached = targets.some((t) => t.tabId === session.tabId && t.attached);
-        if (session.debuggerAttached !== attached) {
-          session.debuggerAttached = attached;
+          session.lastError = "Tracked search tab was closed. Select an eligible Google Search tab and click Resume.";
           mutated = true;
         }
       }
@@ -349,7 +382,7 @@ export function createSequentialAssistedRunner({
     return withActionLock("attachSearchTab", async (op) => {
       const session = await loadSession();
       if (!session) {
-        return { ok: false, error: "Start an assisted session before attaching a search tab." };
+        return { ok: false, error: "Start an assisted session before selecting a search tab." };
       }
       op.sessionId = session.sessionId;
       const numericTabId = Number(tabId);
@@ -367,79 +400,27 @@ export function createSequentialAssistedRunner({
         return { ok: false, error: "Selected tab is not a Google Search results page (/search)." };
       }
 
-      const targets = (await withTimeout(chromeApi.debugger?.getTargets?.(), 5000, "Debugger targets").catch(() => [])) || [];
-      const alreadyAttached = targets.some((t) => t.tabId === numericTabId && t.attached);
-      if (!alreadyAttached && chromeApi.debugger?.attach) {
-        try {
-          await withTimeout(chromeApi.debugger.attach({ tabId: numericTabId }, "1.3"), 8000, "Debugger attach");
-        } catch (err) {
-          return {
-            ok: false,
-            error: `Debugger attachment failed on Tab #${numericTabId}: ${err instanceof Error ? err.message : String(err)}`,
-          };
-        }
-      }
-      await assertOperationStillValid(op, session.sessionId);
-
-      try {
-        await withTimeout(
-          chromeApi.debugger.sendCommand({ tabId: numericTabId }, "Emulation.setGeolocationOverride", {
-            latitude: session.locationConfig.latitude,
-            longitude: session.locationConfig.longitude,
-            accuracy: session.locationConfig.accuracy || 20,
-          }),
-          8000,
-          "Geolocation override"
-        );
-      } catch (err) {
-        return {
-          ok: false,
-          error: `Failed setting GPS override on Tab #${numericTabId}: ${err instanceof Error ? err.message : String(err)}`,
-        };
-      }
-      await assertOperationStillValid(op, session.sessionId);
-
-      const gpsCheck = await withTimeout(
-        verifyBrowserGeolocation({
-          tabId: numericTabId,
-          expectedLatitude: session.locationConfig.latitude,
-          expectedLongitude: session.locationConfig.longitude,
-          chromeApi,
-        }),
-        14000,
-        "Browser GPS verification"
-      );
-      await assertOperationStillValid(op, session.sessionId);
-
       session.tabId = numericTabId;
       session.tabUrl = tab.url;
-      session.locationAppliedAt = new Date().toISOString();
-      session.lastVerifiedAt = gpsCheck.lastVerifiedAt || new Date().toISOString();
-      session.debuggerAttached = gpsCheck.state !== LOCATION_STATES.DEBUGGER_DISCONNECTED;
-      session.browserGpsStatus = gpsCheck.state;
-      session.reportedCoords = gpsCheck.reportedCoords || null;
+      session.locationMode = "external_gs_location_changer";
+      session.browserGpsStatus = "External (GS Location Changer)";
+      session.locationStatusLabel = `Expected: ${session.expectedLocation} · Location managed by GS Location Changer`;
       if (session.restrictionStatus !== RESTRICTION_STATES.SEARCH_RESTRICTED) {
         session.restrictionStatus = RESTRICTION_STATES.VERIFICATION_REQUIRED;
       }
-      session.locationStatusLabel = gpsCheck.state === LOCATION_STATES.GPS_VERIFIED
-        ? `GPS verified (${gpsCheck.reportedCoords?.latitude}, ${gpsCheck.reportedCoords?.longitude})`
-        : gpsCheck.lastError || gpsCheck.state;
-      if (gpsCheck.state === LOCATION_STATES.GPS_VERIFIED) {
-        session.status = ASSISTED_STATES.AWAITING_USER_SEARCH;
-        session.lastError = null;
-        session.manualInstruction = `Attached Tab #${numericTabId}. Click 'Inspect Current Page' to verify Google location & organic rankings.`;
-      } else {
-        session.lastError = gpsCheck.lastError || `GPS check returned '${gpsCheck.state}'.`;
-      }
+      session.status = ASSISTED_STATES.AWAITING_USER_SEARCH;
+      session.lastError = null;
+      session.manualInstruction = `Selected Tab #${numericTabId}. Search '${session.queue[session.currentIndex]?.keyword || ""}' with GS Location Changer active, then click 'Inspect Current Page'.`;
       session.updatedAt = new Date().toISOString();
       await saveSession(session);
-      return { ok: gpsCheck.state === LOCATION_STATES.GPS_VERIFIED, session, gpsCheck, error: session.lastError };
-    }, { timeoutMs: 30000 });
+      return { ok: true, session };
+    }, { timeoutMs: 15000 });
   }
 
   async function startSession({
     clientId,
     locationId,
+    tabId = null,
     keywords = [],
     searchDepth = 50,
     reportingDate = null,
@@ -507,24 +488,27 @@ export function createSequentialAssistedRunner({
         return { ok: false, error: "At least one keyword is required." };
       }
 
-      // Separate session preparation from live Google search verification:
-      // Reuse an existing attached tab ONLY if its applied location matches the selected client location.
-      const locState = locationController ? await locationController.getStatus({ reverifyGps: false }) : null;
-      const locMatchesSelected = Boolean(
-        locState?.config &&
-        locState.config.country === location.country &&
-        Math.abs((locState.config.latitude ?? 999) - Number(location.latitude)) < 0.01 &&
-        Math.abs((locState.config.longitude ?? 999) - Number(location.longitude)) < 0.01
-      );
-      const hasAttachedTab = Boolean(
-        locMatchesSelected && locState?.debuggerAttached && locState?.tabId !== null && locState?.tabId !== undefined
-      );
+      let selectedTab = null;
+      if (tabId !== null && tabId !== undefined && Number.isInteger(Number(tabId))) {
+        try {
+          const candidate = await withTimeout(chromeApi.tabs.get(Number(tabId)), 4000, "Tab lookup");
+          if (candidate?.url && /google\.[^/]+\/search/i.test(candidate.url)) {
+            selectedTab = candidate;
+          }
+        } catch {
+          selectedTab = null;
+        }
+      }
 
       if (searchLock) searchLock.owner = "assisted";
 
       const depth = Math.min(50, Math.max(10, Number(searchDepth) || 50));
       const sessionId = `assist_${clientId}_${Date.now()}`;
       const resolvedReportingDate = reportingDate || new Date().toISOString().slice(0, 10);
+      const targetState = location.stateRegion || location.targetState || location.state || "";
+      const expectedLocation = [location.locationName || location.targetCity, targetState, location.country]
+        .filter(Boolean)
+        .join(", ");
 
       const session = {
         sessionId,
@@ -533,10 +517,12 @@ export function createSequentialAssistedRunner({
         targetDomain: cleanDomain,
         locationId: location.locationId,
         locationName: location.locationName,
+        expectedLocation,
+        locationMode: "external_gs_location_changer",
         locationConfig: {
           locationName: location.locationName,
           targetCity: location.targetCity || location.locationName,
-          targetState: location.stateRegion || location.targetState || location.state || "",
+          targetState,
           country: location.country || "",
           language: location.language || "",
           googleDomain: location.googleDomain || "google.com",
@@ -544,23 +530,20 @@ export function createSequentialAssistedRunner({
           longitude: Number(location.longitude),
           accuracy: Number(location.accuracy) || 20,
         },
-        tabId: hasAttachedTab ? locState.tabId : null,
-        tabUrl: hasAttachedTab ? locState.tabUrl : null,
-        locationAppliedAt: hasAttachedTab ? (locState.lastVerifiedAt || new Date().toISOString()) : null,
-        lastVerifiedAt: hasAttachedTab ? (locState.lastVerifiedAt || null) : null,
-        debuggerAttached: hasAttachedTab,
-        browserGpsStatus: hasAttachedTab ? locState.browserGpsStatus : LOCATION_STATES.NOT_CONFIGURED,
+        tabId: selectedTab ? selectedTab.id : null,
+        tabUrl: selectedTab ? selectedTab.url : null,
+        lastVerifiedAt: null,
+        browserGpsStatus: "External (GS Location Changer)",
         googleLocationStatus: GOOGLE_LOCATION_STATUSES.UNVERIFIED,
-        googleDetectedLocation: null,
+        googleDisplayedLocation: null,
         googleLocationSource: null,
         restrictionStatus: RESTRICTION_STATES.NOT_CHECKED,
-        reportedCoords: hasAttachedTab ? locState.reportedCoords : null,
         searchDepth: depth,
         reportingDate: resolvedReportingDate,
         reusedDateColumnLabel: null,
         autoUpdateSheet: Boolean(autoUpdateSheet),
         sheetMode: sheetMode === "sandbox" ? "sandbox" : "dry-run",
-        status: hasAttachedTab ? ASSISTED_STATES.AWAITING_USER_SEARCH : ASSISTED_STATES.AWAITING_TAB,
+        status: selectedTab ? ASSISTED_STATES.AWAITING_USER_SEARCH : ASSISTED_STATES.AWAITING_TAB,
         currentIndex: 0,
         currentPageNumber: 1,
         accumulatedPages: [],
@@ -568,14 +551,12 @@ export function createSequentialAssistedRunner({
         checkedResults: 0,
         currentPosition: null,
         currentRankingUrl: null,
-        locationStatusLabel: hasAttachedTab
-          ? `${locState.browserGpsStatus} / ${locState.googleLocationStatus || "Unverified"}`
-          : "Awaiting search tab attachment",
+        locationStatusLabel: `Expected: ${expectedLocation} · External (GS Location Changer)`,
         sheetUpdateStatus: autoUpdateSheet ? "Preview will be prepared on completion" : "Disabled",
         lastError: null,
-        manualInstruction: hasAttachedTab
-          ? `Search '${queue[0].keyword}' in Tab #${locState.tabId}, then click 'Inspect Current Page'.`
-          : `Open Google Search for '${queue[0].keyword}', attach the tab, and click 'Inspect Current Page'.`,
+        manualInstruction: selectedTab
+          ? `Search '${queue[0].keyword}' in Tab #${selectedTab.id} with GS Location Changer configured, then click 'Inspect Current Page'.`
+          : `Select an open Google Search tab in the dropdown and click 'Attach Selected Tab' (set location externally in GS Location Changer).`,
         queue,
         createdAt: new Date().toISOString(),
         updatedAt: new Date().toISOString(),
@@ -586,13 +567,13 @@ export function createSequentialAssistedRunner({
         releaseSearchLock();
         return saved;
       }
-      return { ok: true, session };
+      return { ok: true, session: saved.session };
     });
   }
 
   async function prepareSheetPreviewForTask(session, completedTask) {
     if (!session.autoUpdateSheet || !sheetUpdater) {
-      return { status: "Skipped (auto-preview disabled)" };
+      return { status: session.autoUpdateSheet ? "Sheet updater unavailable" : "Disabled" };
     }
     if (completedTask.status !== TASK_STATUSES.RANKED && completedTask.status !== TASK_STATUSES.NOT_FOUND) {
       return { status: "Skipped (result not eligible for Sheet update)" };
@@ -751,8 +732,8 @@ export function createSequentialAssistedRunner({
   async function inspectCurrentTabPage(payload = {}) {
     if (
       payload &&
-      (payload.htmlOverride !== undefined && payload.htmlOverride !== null ||
-        payload.pageUrlOverride !== undefined && payload.pageUrlOverride !== null ||
+      ((payload.htmlOverride !== undefined && payload.htmlOverride !== null) ||
+        (payload.pageUrlOverride !== undefined && payload.pageUrlOverride !== null) ||
         payload.isFixtureTest === true)
     ) {
       return {
@@ -795,125 +776,39 @@ export function createSequentialAssistedRunner({
       if (session.tabId === null || session.tabId === undefined) {
         return {
           ok: false,
-          error: "No search tab attached. Select an eligible Google Search tab and click 'Attach Selected Tab' first.",
-          session,
-        };
-      }
-      if (!session.locationAppliedAt) {
-        return {
-          ok: false,
-          error: `Location override has not been applied to Tab #${session.tabId}. Click 'Attach Selected Tab' first.`,
+          error: "No search tab selected. Choose an open Google Search tab and click 'Attach Selected Tab' first.",
           session,
         };
       }
 
-      // Stage: Verify tracked tab still exists & debugger is attached
+      // Stage: Verify tracked tab still exists
       let liveTab;
       try {
         liveTab = await withTimeout(chromeApi.tabs.get(session.tabId), 5000, "Tab lookup");
       } catch {
         await assertOperationStillValid(op, session.sessionId);
         session.status = ASSISTED_STATES.PAUSED;
-        session.debuggerAttached = false;
-        session.lastError = `[Stage: tab_lookup] Dedicated Tab #${session.tabId} was closed. Attach a Google Search tab and click Resume.`;
+        session.lastError = `[Stage: tab_lookup] Dedicated Tab #${session.tabId} was closed. Select a Google Search tab and click Resume.`;
         await saveSession(session);
         return { ok: false, failedStage: "tab_lookup", error: session.lastError, session };
       }
       await assertOperationStillValid(op, session.sessionId);
 
-      if (chromeApi?.debugger?.getTargets) {
-        const targets = await withTimeout(chromeApi.debugger.getTargets(), 5000, "Debugger targets").catch(() => []);
-        await assertOperationStillValid(op, session.sessionId);
-        const attached = targets.some((t) => t.tabId === session.tabId && t.attached);
-        if (!attached) {
-          session.status = ASSISTED_STATES.PAUSED;
-          session.debuggerAttached = false;
-          session.browserGpsStatus = LOCATION_STATES.DEBUGGER_DISCONNECTED;
-          session.lastError = `[Stage: debugger_check] Debugger disconnected from Tab #${session.tabId}. Re-attach the tab and click Resume.`;
-          await saveSession(session);
-          return { ok: false, failedStage: "debugger_check", error: session.lastError, session };
-        }
-      }
-
-      // Stage: Live browser GPS verification on the tracked tab
-      const gpsCheck = await withTimeout(
-        verifyBrowserGeolocation({
-          tabId: session.tabId,
-          expectedLatitude: session.locationConfig.latitude,
-          expectedLongitude: session.locationConfig.longitude,
-          chromeApi,
-        }),
-        14000,
-        "Browser GPS verification"
-      );
-      await assertOperationStillValid(op, session.sessionId);
-
-      session.browserGpsStatus = gpsCheck.state;
-      session.reportedCoords = gpsCheck.reportedCoords || null;
-      session.lastVerifiedAt = gpsCheck.lastVerifiedAt || new Date().toISOString();
-      if (gpsCheck.state !== LOCATION_STATES.GPS_VERIFIED) {
-        session.status = ASSISTED_STATES.PAUSED;
-        session.lastError = `[Stage: gps_verification] ${gpsCheck.lastError || `Browser GPS check returned '${gpsCheck.state}'.`}`;
-        session.locationStatusLabel = session.lastError;
-        session.lastDiagnostics = buildSearchDiagnostics({
-          tabId: session.tabId,
-          operationId: op.operationId,
-          pageUrl: liveTab?.url || session.tabUrl || "",
-          expectedKeyword: currentTask.keyword,
-          classification: gpsCheck.permissionErrorCode || gpsCheck.state,
-          reason: session.lastError,
-          evidenceCategory: "geolocation_probe",
-          failedStage: "gps_verification",
-        });
-        await saveSession(session);
-        return { ok: false, failedStage: "gps_verification", diagnostics: session.lastDiagnostics, error: session.lastError, gpsCheck, session };
-      }
-
-      // Stage: Read existing permitted search page DOM & document navigation timing
+      // Stage: Read existing permitted search page DOM via content script (no Chrome debugger)
       let pageHtml = "";
       let pageUrl = liveTab?.url || "";
-      let navigationStartMs = null;
       try {
-        const evalRes = await withTimeout(
-          chromeApi.debugger.sendCommand({ tabId: session.tabId }, "Runtime.evaluate", {
-            expression: `({ html: document.documentElement ? document.documentElement.outerHTML : "", pageUrl: window.location.href, navigationStartMs: typeof performance !== "undefined" ? performance.timeOrigin : null })`,
-            returnByValue: true,
-          }),
-          10000,
-          "SERP DOM evaluation"
-        );
+        const readRes = await readSerpPageFromTab(session.tabId);
         await assertOperationStillValid(op, session.sessionId);
-        pageHtml = evalRes?.result?.value?.html || "";
-        pageUrl = evalRes?.result?.value?.pageUrl || pageUrl;
-        navigationStartMs = evalRes?.result?.value?.navigationStartMs ?? null;
+        pageHtml = readRes.html || "";
+        pageUrl = readRes.pageUrl || pageUrl;
       } catch (err) {
         if (err?.isCancelledOp) throw err;
         await assertOperationStillValid(op, session.sessionId);
         session.status = ASSISTED_STATES.PAUSED;
-        session.debuggerAttached = false;
-        session.lastError = `[Stage: read_page] Failed reading Tab #${session.tabId}: ${err instanceof Error ? err.message : String(err)}`;
+        session.lastError = `[Stage: read_page] ${err instanceof Error ? err.message : String(err)}`;
         await saveSession(session);
         return { ok: false, failedStage: "read_page", error: session.lastError, session };
-      }
-
-      // Stage: Freshness check — reject search documents loaded before GPS location override was applied
-      const appliedMs = session.locationAppliedAt ? Date.parse(session.locationAppliedAt) : NaN;
-      if (Number.isFinite(navigationStartMs) && Number.isFinite(appliedMs) && navigationStartMs + 500 < appliedMs) {
-        session.status = ASSISTED_STATES.PAUSED;
-        session.restrictionStatus = RESTRICTION_STATES.VERIFICATION_REQUIRED;
-        session.lastError = `[Stage: search_freshness] This Google Search page was loaded before the location override was applied. Refresh or re-run the search in Tab #${session.tabId}, then click 'Inspect Current Page'.`;
-        session.lastDiagnostics = buildSearchDiagnostics({
-          tabId: session.tabId,
-          operationId: op.operationId,
-          pageUrl,
-          expectedKeyword: currentTask.keyword,
-          classification: "Stale pre-location document",
-          reason: session.lastError,
-          evidenceCategory: "navigation_timing",
-          failedStage: "search_freshness",
-        });
-        await saveSession(session);
-        return { ok: false, failedStage: "search_freshness", diagnostics: session.lastDiagnostics, error: session.lastError, session };
       }
 
       // Stage: Verify Google search URL, domain, query identity, and pagination sequence
@@ -987,6 +882,7 @@ export function createSequentialAssistedRunner({
         };
       }
 
+      // Stage: Inspect Google displayed location footer (passive check; pause on conflict)
       const googleFooter = inspectGoogleSearchHtml({
         html: pageHtml,
         pageUrl,
@@ -994,14 +890,16 @@ export function createSequentialAssistedRunner({
         targetState: session.locationConfig.targetState || "",
         targetCountry: session.locationConfig.country,
       });
-      if (googleFooter.status !== GOOGLE_LOCATION_STATUSES.MATCHED || !googleFooter.strictRankingEligible) {
+      session.googleDisplayedLocation = googleFooter.detectedLocation || "Unavailable on page";
+      session.googleLocationSource = googleFooter.locationSource || "External (GS Location Changer)";
+      session.googleLocationStatus = googleFooter.status;
+      session.lastVerifiedAt = new Date().toISOString();
+
+      if (googleFooter.status === GOOGLE_LOCATION_STATUSES.MISMATCH) {
         session.status = ASSISTED_STATES.PAUSED;
         session.restrictionStatus = RESTRICTION_STATES.VERIFICATION_REQUIRED;
-        session.googleLocationStatus = googleFooter.status;
-        session.googleDetectedLocation = googleFooter.detectedLocation || null;
-        session.googleLocationSource = googleFooter.locationSource || null;
-        session.lastError = `[Stage: google_location] ${googleFooter.error || googleFooter.warning || "Google location mismatch/unavailable on search page."}`;
-        session.locationStatusLabel = `${googleFooter.status}: ${session.lastError}`;
+        session.lastError = `[Stage: google_location] ${googleFooter.error || `Displayed Google location '${googleFooter.detectedLocation}' conflicts with expected '${session.expectedLocation}'. Update GS Location Changer and refresh the tab.`}`;
+        session.locationStatusLabel = `Conflict: ${googleFooter.detectedLocation} vs ${session.expectedLocation}`;
         session.lastDiagnostics = buildSearchDiagnostics({
           tabId: session.tabId,
           operationId: op.operationId,
@@ -1017,20 +915,10 @@ export function createSequentialAssistedRunner({
       }
 
       session.restrictionStatus = RESTRICTION_STATES.NORMAL;
-      session.googleLocationStatus = GOOGLE_LOCATION_STATUSES.MATCHED;
-      session.googleDetectedLocation = googleFooter.detectedLocation;
-      session.googleLocationSource = googleFooter.locationSource;
       session.lastDiagnostics = null;
-      session.locationStatusLabel = `GPS verified / ${googleFooter.detectedLocation} (${googleFooter.locationSourceType})`;
-      if (locationController?.recordLiveCheckVerification) {
-        await locationController.recordLiveCheckVerification({
-          tabId: session.tabId,
-          pageUrl,
-          gpsCheck,
-          googleFooterCheck: googleFooter,
-        });
-        await assertOperationStillValid(op, session.sessionId);
-      }
+      session.locationStatusLabel = googleFooter.detectedLocation
+        ? `Expected: ${session.expectedLocation} | Google: ${googleFooter.detectedLocation} (${googleFooter.locationSource || "footer"})`
+        : `Expected: ${session.expectedLocation} | Google footer unavailable (GS Location Changer)`;
 
       session.seenStartOffsets = [...(session.seenStartOffsets || []), pageIdCheck.startOffset];
       const pageEntry = { ...parsed, pageNumber: session.currentPageNumber, pageUrl };
@@ -1046,18 +934,29 @@ export function createSequentialAssistedRunner({
 
       if (calc.status === RANKING_STATUSES.RANKED || calc.status === RANKING_STATUSES.NOT_FOUND) {
         const isRanked = calc.status === RANKING_STATUSES.RANKED;
+        const locationEvidence = {
+          mode: "external_gs_location_changer",
+          expectedLocation: session.expectedLocation,
+          googleDisplayedLocation: session.googleDisplayedLocation,
+          googleLocationSource: session.googleLocationSource,
+          googleLocationSourceType: googleFooter.locationSourceType || "unknown",
+          googleLocationStatus: googleFooter.status,
+        };
+
         currentTask.status = isRanked ? TASK_STATUSES.RANKED : TASK_STATUSES.NOT_FOUND;
         currentTask.position = isRanked ? calc.position : null;
         currentTask.rankingUrl = isRanked ? calc.rankingUrl : null;
         currentTask.checkedResults = calc.checkedResults;
         currentTask.actualVerifiedDepth = calc.checkedResults;
         currentTask.verifiedEndOfResults = Boolean(calc.verifiedEndOfResults);
-        currentTask.sourceMode = "live_google";
-        currentTask.browserGpsStatus = "GPS verified";
-        currentTask.googleLocationStatus = "Google location matched";
-        currentTask.googleLocationSource = googleFooter.locationSource;
-        currentTask.googleLocationSourceType = googleFooter.locationSourceType;
-        currentTask.googleDetectedLocation = googleFooter.detectedLocation;
+        currentTask.sourceMode = "assisted_external_location";
+        currentTask.locationMode = "external_gs_location_changer";
+        currentTask.locationEvidence = locationEvidence;
+        currentTask.browserGpsStatus = "External (GS Location Changer)";
+        currentTask.googleLocationStatus = googleFooter.status;
+        currentTask.googleLocationSource = googleFooter.locationSource || "External (GS Location Changer)";
+        currentTask.googleLocationSourceType = googleFooter.locationSourceType || "unknown";
+        currentTask.googleDetectedLocation = session.googleDisplayedLocation;
         currentTask.isLiveVerified = true;
         currentTask.clientId = session.clientId;
         currentTask.locationId = session.locationId;
@@ -1070,7 +969,6 @@ export function createSequentialAssistedRunner({
           resultId: `${session.sessionId}::${currentTask.taskId}`,
         });
 
-        // Strict persistence validation before marking keyword completed
         if (clientStorage?.saveResultsBatch) {
           const sr = await withTimeout(
             clientStorage.saveResultsBatch([{ ...resultRec, recordKey: resultRec.resultId }]),
@@ -1125,7 +1023,7 @@ export function createSequentialAssistedRunner({
       session.updatedAt = new Date().toISOString();
       await saveSession(session);
       return { ok: true, keywordFinished: false, session };
-    }, { timeoutMs: 35000 });
+    }, { timeoutMs: 25000 });
   }
 
   async function skipKeyword() {
@@ -1135,7 +1033,6 @@ export function createSequentialAssistedRunner({
       const cur = session.queue[session.currentIndex];
       if (!cur) return { ok: false, error: "No current keyword to skip." };
 
-      // Never overwrite a previously valid ranking or mark skipped as NA
       if (cur.status !== TASK_STATUSES.RANKED && cur.status !== TASK_STATUSES.NOT_FOUND) {
         cur.status = TASK_STATUSES.INCOMPLETE_SEARCH;
         cur.skippedByUser = true;
@@ -1233,38 +1130,29 @@ export function createSequentialAssistedRunner({
       if (session.tabId === null || session.tabId === undefined) {
         session.status = ASSISTED_STATES.AWAITING_TAB;
         await saveSession(session);
-        return { ok: false, error: "Attach an eligible Google Search tab before resuming.", session };
+        return { ok: false, error: "Select an eligible Google Search tab before resuming.", session };
       }
-      const gpsCheck = await withTimeout(
-        verifyBrowserGeolocation({
-          tabId: session.tabId,
-          expectedLatitude: session.locationConfig.latitude,
-          expectedLongitude: session.locationConfig.longitude,
-          chromeApi,
-        }),
-        14000,
-        "Browser GPS verification"
-      );
-      await assertOperationStillValid(op, session.sessionId);
-      if (gpsCheck.state !== LOCATION_STATES.GPS_VERIFIED) {
-        return { ok: false, error: gpsCheck.lastError || `GPS check returned '${gpsCheck.state}'.`, session };
+      if (chromeApi?.tabs?.get) {
+        try {
+          const tab = await withTimeout(chromeApi.tabs.get(session.tabId), 4000, "Tab lookup");
+          session.tabUrl = tab?.url || session.tabUrl;
+        } catch {
+          session.tabId = null;
+          session.status = ASSISTED_STATES.AWAITING_TAB;
+          await saveSession(session);
+          return { ok: false, error: "Tracked search tab was closed. Select an eligible Google Search tab first.", session };
+        }
       }
       if (searchLock && !searchLock.owner) searchLock.owner = "assisted";
       session.status = ASSISTED_STATES.AWAITING_USER_SEARCH;
-      session.browserGpsStatus = gpsCheck.state;
-      session.reportedCoords = gpsCheck.reportedCoords || null;
-      session.lastVerifiedAt = gpsCheck.lastVerifiedAt || new Date().toISOString();
-      // Never mark Normal from GPS alone; require fresh page inspection
       session.restrictionStatus = RESTRICTION_STATES.VERIFICATION_REQUIRED;
       session.lastError = null;
-      session.locationStatusLabel = `GPS verified (${gpsCheck.reportedCoords?.latitude}, ${gpsCheck.reportedCoords?.longitude})`;
       session.updatedAt = new Date().toISOString();
       await saveSession(session);
       return { ok: true, session };
-    }, { timeoutMs: 20000 });
+    }, { timeoutMs: 15000 });
   }
 
-  // Lock-free safe cancellation & recovery so Stop always works even when an operation is stuck
   async function stopSession() {
     if (inFlightSheetWrite || (activeOperation && activeOperation.type === "approveSheetUpdate")) {
       if (activeOperation) activeOperation.cancelled = true;
@@ -1288,16 +1176,7 @@ export function createSequentialAssistedRunner({
       return { ok: true, cancelledInFlight, session: null };
     }
 
-    if (session.tabId !== null && session.tabId !== undefined && chromeApi?.debugger?.detach) {
-      await withTimeout(
-        chromeApi.debugger.detach({ tabId: session.tabId }).catch(() => {}),
-        3000,
-        "Debugger detach"
-      ).catch(() => {});
-    }
-
     session.status = ASSISTED_STATES.STOPPED;
-    session.debuggerAttached = false;
     session.activeOperation = null;
     session.cancellationRequestedAt = new Date().toISOString();
     session.lastError = null;

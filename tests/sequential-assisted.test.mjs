@@ -142,13 +142,18 @@ test("Sequential Assisted Workflow: processes 1 keyword at a time on 1 tab, stop
   );
   assert.equal(gLoc.ok, true);
 
-  // Start user-controlled assisted workflow (isAuthorized=false -> user navigates manually)
+  // Start user-controlled assisted workflow (without GPS/debugger dependency)
+  const searchTab = await mockChrome.tabs.create({
+    url: "https://www.google.com.au/search?q=seo+agency+sydney&start=0",
+    title: "seo agency sydney - Google Search",
+  });
   const startRes = await handleRuntimeMessage(
     {
       type: MESSAGE_TYPES.ASSISTED_START,
       payload: {
         clientId: cli.client.clientId,
         locationId: loc.location.locationId,
+        tabId: searchTab.id,
         keywords: [
           { keyword: "seo agency sydney", rowPosition: 7 },
           { keyword: "second keyword", rowPosition: 8 },
@@ -163,7 +168,6 @@ test("Sequential Assisted Workflow: processes 1 keyword at a time on 1 tab, stop
   );
   assert.equal(startRes.ok, true);
   assert.equal(startRes.session.status, ASSISTED_STATES.AWAITING_USER_SEARCH);
-  assert.equal(mockChrome._tabs.size, 1); // Strictly 1 dedicated tab
 
   // Cannot advance to nextKeyword before current keyword completes
   const prematureNext = await handleRuntimeMessage({ type: MESSAGE_TYPES.ASSISTED_NEXT_KEYWORD }, null, mockChrome);

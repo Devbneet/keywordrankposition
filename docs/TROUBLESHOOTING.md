@@ -6,8 +6,10 @@
   - Open Chrome Site settings for the displayed Google origin (e.g. `https://www.google.com`), set **Location** to **Allow**, reload the tab, then click **Attach Selected Tab** / **Test Location**.
 - **Dashboard Location Inputs Show Australia After Selecting a US Client**:
   - Fixed in `v1.0.0-rc.5`: the Client Locations form now requires explicit Country selection (never inheriting Australia from Jobs & Checks defaults), preserves `stateRegion`/`state`, and persists location updates from **Apply Location** back to the active client location record.
-- **"Tab is in the background" / `TAB_NOT_VISIBLE` during GPS verification**:
-  - Chrome throttles `navigator.geolocation.getCurrentPosition` on background tabs. Switch to / activate the attached Google Search tab in Chrome, then click **Resume** or **Inspect Current Page**.
+- **"Content script is not active on Tab #..."**:
+  - Refresh the selected Google Search tab once in Chrome so `content/serp-reader.js` loads, then click **Inspect Current Page**.
+- **"Displayed Google location '...' conflicts with expected '...'"**:
+  - Update your target location in **GS Location Changer**, refresh the Google Search tab, and click **Resume** -> **Inspect Current Page**.
 - **False-positive CAPTCHA on normal `/search` pages**:
   - Fixed in `v1.0.0-rc.6`: `classifySearchPageAccess()` ignores `<script>` / metadata references and inspects visible DOM challenge forms, visible restriction text, and URL pathnames.
 - **"Assisted operation '...' is already in progress" or Stuck Session**:

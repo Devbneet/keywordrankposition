@@ -25,6 +25,22 @@
     "service_worker": "background/service-worker.js",
     "type": "module"
   },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://www.google.com/search*",
+        "https://www.google.com.au/search*",
+        "https://www.google.co.uk/search*",
+        "https://www.google.ca/search*",
+        "https://www.google.co.in/search*",
+        "https://www.google.co.nz/search*",
+        "https://www.google.com/sorry/*",
+        "https://consent.google.com/*"
+      ],
+      "js": ["content/serp-reader.js"],
+      "run_at": "document_idle"
+    }
+  ],
   "action": {
     "default_popup": "popup/popup.html",
     "default_title": "Digital Minds Rank Tracker",

@@ -313,15 +313,14 @@ test("RC.6 integrated workflow: incidental /sorry/index in script passes, search
   assert.equal(confirmedResume.session.restrictionStatus, RESTRICTION_STATES.VERIFICATION_REQUIRED);
 });
 
-test("RC.6 search_freshness rejects page loaded before GPS override was applied", async () => {
+test("RC.6 google_location pauses workflow when displayed footer conflicts with expected client location", async () => {
   const htmlRef = {
-    current: `<div id="search"><div class="MjjYud"><div class="yuRUbf"><a href="https://tsrcomsupply.com/"><h3>TSR</h3></a></div></div></div><div id="Wprf1b">Denver, CO - From your device</div>`,
+    current: `<div id="search"><div class="MjjYud"><div class="yuRUbf"><a href="https://tsrcomsupply.com/"><h3>TSR</h3></a></div></div></div><div id="Wprf1b">Sydney, Australia - From your device</div>`,
   };
-  const staleNavMs = Date.now() - 60000;
-  const mockChrome = createRc6MockChrome({ htmlRef, tabActive: true, navigationStartMs: staleNavMs });
+  const mockChrome = createRc6MockChrome({ htmlRef, tabActive: true });
 
   const cli = await handleRuntimeMessage(
-    { type: MESSAGE_TYPES.CLIENT_CREATE, payload: { clientName: "Freshness Client", websiteDomain: "tsrcomsupply.com" } },
+    { type: MESSAGE_TYPES.CLIENT_CREATE, payload: { clientName: "Conflict Client", websiteDomain: "tsrcomsupply.com" } },
     null,
     mockChrome
   );
@@ -351,9 +350,10 @@ test("RC.6 search_freshness rejects page loaded before GPS override was applied"
   );
   await handleRuntimeMessage({ type: MESSAGE_TYPES.ASSISTED_ATTACH_TAB, payload: { tabId: tab.id } }, null, mockChrome);
 
-  const staleRes = await handleRuntimeMessage({ type: MESSAGE_TYPES.ASSISTED_INSPECT_PAGE }, null, mockChrome);
-  assert.equal(staleRes.ok, false);
-  assert.equal(staleRes.failedStage, "search_freshness");
-  assert.equal(staleRes.session.restrictionStatus, RESTRICTION_STATES.VERIFICATION_REQUIRED);
+  const conflictRes = await handleRuntimeMessage({ type: MESSAGE_TYPES.ASSISTED_INSPECT_PAGE }, null, mockChrome);
+  assert.equal(conflictRes.ok, false);
+  assert.equal(conflictRes.failedStage, "google_location");
+  assert.equal(conflictRes.session.status, ASSISTED_STATES.PAUSED);
+  assert.equal(conflictRes.session.restrictionStatus, RESTRICTION_STATES.VERIFICATION_REQUIRED);
 });
 

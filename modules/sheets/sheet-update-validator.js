@@ -33,13 +33,33 @@ export function isTaskEligibleForLiveSheetWrite(task) {
   return { eligible: true };
 }
 
-const ALLOWED_LIVE_SOURCE_MODES = new Set(["live_google", "live_bulk", "live_single"]);
+const ALLOWED_LIVE_SOURCE_MODES = new Set([
+  "live_google",
+  "live_bulk",
+  "live_single",
+  "assisted_external_location",
+]);
 
 export function hasPositiveCanonicalEvidence(task) {
   if (!task || typeof task !== "object") return { ok: false, reason: "Missing task record." };
   const sourceMode = task.sourceMode || task.source || "";
   if (!ALLOWED_LIVE_SOURCE_MODES.has(sourceMode)) {
     return { ok: false, reason: `Invalid or missing live sourceMode '${sourceMode || "none"}'.` };
+  }
+  if (
+    sourceMode === "assisted_external_location" &&
+    task.locationMode === "external_gs_location_changer"
+  ) {
+    if (!task.locationEvidence) {
+      return { ok: false, reason: "Missing locationEvidence for external GS Location Changer mode." };
+    }
+    if (task.googleLocationStatus === "Google location mismatch") {
+      return { ok: false, reason: "Displayed Google location conflicted with client location." };
+    }
+    if (task.isLiveVerified !== true) {
+      return { ok: false, reason: "Task isLiveVerified must be explicitly true." };
+    }
+    return { ok: true };
   }
   const gpsStatus = task.browserGpsVerification || task.browserGpsStatus || "";
   const googleStatus = task.googleLocationVerification || task.googleLocationStatus || task.locationVerificationStatus || "";

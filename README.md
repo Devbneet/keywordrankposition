@@ -8,7 +8,7 @@ An internal, 100% free **Chrome Extension (Manifest V3)** (`v1.0.0-rc.4`) for **
 
 ## Key Features (Phases 1–12)
 
-- **Browser Geolocation Simulation (`chrome.debugger`):** Sets exact latitude/longitude/accuracy on a dedicated verification tab and verifies `navigator.geolocation` output.
+- **Simplified GS Location Changer + Content Script Ranking:** Delegates GPS/location setup externally to GS Location Changer and reads permitted Google Search tabs via `content/serp-reader.js` (`chrome.tabs.sendMessage`) without requiring Chrome debugger attachment.
 - **Google Search Location Verification:** Verifies Google's displayed location (`Device-Based` vs `IP-Based`) and blocks live checks on mismatch or CAPTCHA.
 - **Accurate Organic Ranking Detection:** Parses organic SERP results while excluding ads, shopping, AI Overviews, local packs, PAA, and carousels; distinguishes `Ranked`, `Not Found`, and `Incomplete`.
 - **Ranking Accuracy Lab:** Compares extension rankings against GS Location Changer manual baselines with CSV/JSON export.

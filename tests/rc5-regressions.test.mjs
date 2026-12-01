@@ -239,7 +239,7 @@ test("RC.5 integrated 12-step assisted workflow: client -> Denver location -> im
   assert.equal(listRes.tabs.length, 1);
   assert.equal(listRes.tabs[0].id, searchTab.id);
 
-  // 6 & 7. Attach tab & verify browser GPS
+  // 6 & 7. Attach tab (external GS Location Changer mode — no GPS probe)
   const attachRes = await handleRuntimeMessage(
     { type: MESSAGE_TYPES.ASSISTED_ATTACH_TAB, payload: { tabId: searchTab.id } },
     null,
@@ -247,7 +247,7 @@ test("RC.5 integrated 12-step assisted workflow: client -> Denver location -> im
   );
   assert.equal(attachRes.ok, true);
   assert.equal(attachRes.session.status, ASSISTED_STATES.AWAITING_USER_SEARCH);
-  assert.equal(attachRes.session.reportedCoords.latitude, 39.669264);
+  assert.equal(attachRes.session.browserGpsStatus, "External (GS Location Changer)");
 
   // 8 & 9. Inspect Current Page & persist result
   const inspectRes = await handleRuntimeMessage({ type: MESSAGE_TYPES.ASSISTED_INSPECT_PAGE }, null, mockChrome);
@@ -267,7 +267,6 @@ test("RC.5 integrated 12-step assisted workflow: client -> Denver location -> im
   assert.equal(stopRes.ok, true);
   assert.equal(stopRes.session.status, ASSISTED_STATES.STOPPED);
   assert.equal(stopRes.session.queue[0].status, TASK_STATUSES.RANKED);
-  assert.ok(mockChrome._getDetachCount() >= 1);
 });
 
 test("RC.5 operation lock & Stop recovery: duplicate clicks blocked cleanly, rejected debugger releases lock, Stop cancels hung operation", async () => {

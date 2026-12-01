@@ -37,6 +37,17 @@ export function isCanonicalLiveVerified(record) {
   }
   if (record.isMock || record.isAccuracyFixture) return false;
   if (record.invalidatedByLocationChange) return false;
+  const isExternalLocationMode =
+    record.sourceMode === "assisted_external_location" &&
+    record.locationMode === "external_gs_location_changer";
+  if (isExternalLocationMode) {
+    return Boolean(
+      record.isLiveVerified === true &&
+        record.verificationEligibility === true &&
+        record.locationEvidence &&
+        record.googleLocationStatus !== "Google location mismatch"
+    );
+  }
   return Boolean(
     record.isLiveVerified === true &&
       record.verificationEligibility === true &&
@@ -56,14 +67,23 @@ export function createCanonicalRankingResult(input = {}) {
   );
   const verifiedEndOfResults = Boolean(input.verifiedEndOfResults ?? input.endOfResultsVerified);
   const isManual = sourceMode === "manual_html";
-  const hasPositiveLocation =
-    !isManual &&
-    !input.isMock &&
-    !input.isAccuracyFixture &&
-    input.browserGpsStatus === "GPS verified" &&
-    input.googleLocationStatus === "Google location matched" &&
-    input.googleLocationSourceType === "device" &&
-    !input.invalidatedByLocationChange;
+  const isExternalLocationMode =
+    sourceMode === "assisted_external_location" &&
+    input.locationMode === "external_gs_location_changer";
+  const hasPositiveLocation = isExternalLocationMode
+    ? !isManual &&
+      !input.isMock &&
+      !input.isAccuracyFixture &&
+      Boolean(input.locationEvidence) &&
+      input.googleLocationStatus !== "Google location mismatch" &&
+      !input.invalidatedByLocationChange
+    : !isManual &&
+      !input.isMock &&
+      !input.isAccuracyFixture &&
+      input.browserGpsStatus === "GPS verified" &&
+      input.googleLocationStatus === "Google location matched" &&
+      input.googleLocationSourceType === "device" &&
+      !input.invalidatedByLocationChange;
 
   const isLiveVerified = Boolean(
     hasPositiveLocation &&
@@ -103,6 +123,8 @@ export function createCanonicalRankingResult(input = {}) {
     language: input.language || null,
     googleDomain: input.googleDomain || null,
     sourceMode,
+    locationMode: input.locationMode || null,
+    locationEvidence: input.locationEvidence || null,
     verificationEligibility: isLiveVerified,
     isLiveVerified,
     status: input.status || RANKING_STATUSES.INCOMPLETE_SEARCH,
