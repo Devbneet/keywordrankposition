@@ -27,6 +27,7 @@ const registerSandboxBtn = document.getElementById("btn-sp-register-sandbox");
 
 const domainInput = document.getElementById("sp-domain");
 const depthSelect = document.getElementById("sp-depth");
+const intendedLocationInput = document.getElementById("sp-intended-location");
 const googleLocEl = document.getElementById("sp-google-loc");
 
 const bannerEl = document.getElementById("sp-banner");
@@ -84,6 +85,7 @@ async function savePrefs() {
     serpColumn: colSerpInput.value.trim().toUpperCase() || "G",
     latestDateColumn: colDateInput.value.trim().toUpperCase() || "H",
     targetDomain: domainInput.value.trim(),
+    intendedLocation: intendedLocationInput?.value.trim() || "",
     searchDepth: Number(depthSelect.value) || 50,
     subset: subsetSelect.value || "all",
     sheetMode: sheetModeSelect.value || "dry-run",
@@ -101,6 +103,7 @@ async function loadPrefs() {
   if (p.serpColumn) colSerpInput.value = p.serpColumn;
   if (p.latestDateColumn) colDateInput.value = p.latestDateColumn;
   if (p.targetDomain) domainInput.value = p.targetDomain;
+  if (p.intendedLocation && intendedLocationInput) intendedLocationInput.value = p.intendedLocation;
   if (p.searchDepth) depthSelect.value = String(p.searchDepth);
   if (p.reportingDate) reportingDateValue = p.reportingDate;
   if (p.subset) subsetSelect.value = p.subset;
@@ -178,7 +181,7 @@ async function loadSelectedWorksheet(preferredWsId = "") {
   });
 
   if (!res?.ok) {
-    setBanner("error", res?.error || "Could not read keywords from worksheet.");
+    setBanner("error", `[SHEET_LOAD_FAILED] ${res?.error || "Could not read keywords from worksheet."}`);
     return;
   }
 
@@ -206,7 +209,7 @@ async function loadSpreadsheet(preferredWsId = "") {
     payload: { sheetUrlOrId },
   });
   if (!wsRes?.ok) {
-    return setBanner("error", wsRes?.error || "Failed loading Google Sheet.");
+    return setBanner("error", `[SHEET_LOAD_FAILED] ${wsRes?.error || "Failed loading Google Sheet."}`);
   }
   loadedWorksheets = wsRes.worksheets || [];
   worksheetSelect.replaceChildren();
@@ -352,6 +355,7 @@ depthSelect.addEventListener("change", () => {
   savePrefs();
 });
 domainInput.addEventListener("change", savePrefs);
+intendedLocationInput?.addEventListener("change", savePrefs);
 sheetModeSelect.addEventListener("change", () => {
   savePrefs();
   renderSession(activeSession);
@@ -402,10 +406,12 @@ startBtn.addEventListener("click", async () => {
       : null;
 
     const mode = sheetModeSelect.value || "dry-run";
+    const intendedLocation = intendedLocationInput?.value.trim() || "";
     const res = await chrome.runtime.sendMessage({
       type: MESSAGE_TYPES.ASSISTED_START,
       payload: {
         targetDomain,
+        intendedLocation,
         directSheetConfig,
         keywords,
         searchDepth: Number(depthSelect.value) || 50,
@@ -414,8 +420,19 @@ startBtn.addEventListener("click", async () => {
         autoStart: true,
         autoUpdateSheet: Boolean(autoSheetChk.checked && directSheetConfig),
         sheetMode: mode,
-        autoApproveSandboxUpdates: mode === "sandbox",
-        sandboxConfirmation: mode === "sandbox" ? { approved: true } : null,
+        autoApproveSandboxUpdates: mode === "sandbox" && Boolean(directSheetConfig?.spreadsheetId),
+        sandboxConfirmation:
+          mode === "sandbox" && directSheetConfig?.spreadsheetId
+            ? {
+                approved: true,
+                spreadsheetId: directSheetConfig.spreadsheetId,
+                worksheetId: directSheetConfig.worksheetId,
+                keywordColumn: directSheetConfig.keywordColumn,
+                serpColumn: directSheetConfig.serpColumn,
+                latestDateColumn: directSheetConfig.latestDateColumn,
+                reportingDate: reportingDateValue,
+              }
+            : null,
       },
     });
     if (res?.session) renderSession(res.session);

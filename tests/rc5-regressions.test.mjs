@@ -141,7 +141,7 @@ test("RC.5 read rejection releases lock and recovers safely", async () => {
 
   const failedInspect = await handleRuntimeMessage({ type: MESSAGE_TYPES.ASSISTED_INSPECT_PAGE }, null, mockChromeReject);
   assert.equal(failedInspect.ok, false);
-  assert.equal(failedInspect.failedStage, "read_page");
+  assert.equal(failedInspect.failedStage, "CONTENT_SCRIPT_UNAVAILABLE");
 
   const stopAfterFail = await handleRuntimeMessage({ type: MESSAGE_TYPES.ASSISTED_STOP }, null, mockChromeReject);
   assert.equal(stopAfterFail.ok, true);

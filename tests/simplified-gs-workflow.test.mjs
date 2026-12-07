@@ -102,7 +102,7 @@ test("Simplified GS Location Changer workflow: content-script inspection, multi-
   htmlRef.current = `<div id="search"><div class="MjjYud"><a href="https://tsrcomsupply.com/"><h3>TSR</h3></a></div></div>`;
   const wrongKw = await handleRuntimeMessage({ type: MESSAGE_TYPES.ASSISTED_INSPECT_PAGE }, null, mockChrome);
   assert.equal(wrongKw.ok, false);
-  assert.equal(wrongKw.failedStage, "page_identity");
+  assert.equal(wrongKw.failedStage, "PAGINATION_FAILED");
 
   mockChrome._tabs.get(tab.id).url = "https://www.google.com/search?q=tsr+comsupply&start=0";
   htmlRef.current = `

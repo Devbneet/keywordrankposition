@@ -17,8 +17,9 @@
       const html = document.documentElement ? document.documentElement.outerHTML : "";
       const pageUrl = window.location.href;
       const title = document.title || "";
+      const readyState = document.readyState || "complete";
       const navigationStartMs = typeof performance !== "undefined" ? performance.timeOrigin : null;
-      sendResponse({ ok: true, html, pageUrl, title, navigationStartMs });
+      sendResponse({ ok: true, html, pageUrl, title, readyState, navigationStartMs });
     } catch (err) {
       sendResponse({
         ok: false,

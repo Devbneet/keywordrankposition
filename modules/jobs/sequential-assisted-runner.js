@@ -32,6 +32,35 @@ export const ASSISTED_STATES = Object.freeze({
   STOPPED: "Stopped",
 });
 
+export const EXECUTION_STATES = Object.freeze({
+  READY: "Ready",
+  STARTING: "Starting",
+  SEARCHING: "Searching",
+  WAITING_FOR_RESULTS: "Waiting for results",
+  EXTRACTING_RANKINGS: "Extracting rankings",
+  UPDATING_SPREADSHEET: "Updating spreadsheet",
+  ADVANCING_KEYWORD: "Advancing keyword",
+  PAUSED: "Paused",
+  BLOCKED: "Blocked",
+  COMPLETED: "Completed",
+  STOPPED: "Stopped",
+  FAILED: "Failed",
+});
+
+export const DIAGNOSTIC_STAGES = Object.freeze({
+  SHEET_LOAD_FAILED: "SHEET_LOAD_FAILED",
+  PROVIDER_NOT_CONFIGURED: "PROVIDER_NOT_CONFIGURED",
+  PROVIDER_AUTHORIZATION_FAILED: "PROVIDER_AUTHORIZATION_FAILED",
+  TAB_NAVIGATION_FAILED: "TAB_NAVIGATION_FAILED",
+  CONTENT_SCRIPT_UNAVAILABLE: "CONTENT_SCRIPT_UNAVAILABLE",
+  LOCATION_MISMATCH: "LOCATION_MISMATCH",
+  SEARCH_RESTRICTED: "SEARCH_RESTRICTED",
+  PAGINATION_FAILED: "PAGINATION_FAILED",
+  PARSING_FAILED: "PARSING_FAILED",
+  SHEET_UPDATE_FAILED: "SHEET_UPDATE_FAILED",
+  SESSION_RECOVERY_REQUIRED: "SESSION_RECOVERY_REQUIRED",
+});
+
 export const RESTRICTION_STATES = Object.freeze({
   NOT_CHECKED: "Not checked",
   NORMAL: "Normal",
@@ -60,9 +89,13 @@ function isLocalMockOrigin(urlOrHost) {
 
 export function validateSearchProviderAuthorization(auth) {
   const unavailableMsg =
-    "Unattended Google searching is unavailable: no verified search-provider authorization is present (a local checkbox or credential flag alone does not establish provider authorization).";
+    "Unattended search is unavailable: no supported authorized search provider is configured. Live automated Google scraping is disabled; configure a supported search source or use manual inspection.";
   if (!auth || typeof auth !== "object" || Array.isArray(auth)) {
-    return { authorized: false, reason: unavailableMsg };
+    return {
+      authorized: false,
+      diagnosticStage: DIAGNOSTIC_STAGES.PROVIDER_NOT_CONFIGURED,
+      reason: unavailableMsg,
+    };
   }
   const provider = String(auth.provider || "").trim();
   if (provider === "local_mock_search_provider") {
@@ -70,32 +103,26 @@ export function validateSearchProviderAuthorization(auth) {
     if (!isLocalMockOrigin(baseUrl)) {
       return {
         authorized: false,
-        reason: "Local mock search provider requires a localhost/127.0.0.1 searchBaseUrl.",
+        diagnosticStage: DIAGNOSTIC_STAGES.PROVIDER_AUTHORIZATION_FAILED,
+        reason: "Local mock search provider requires a localhost/127.0.0.1 searchBaseUrl and never unlocks live Google navigation.",
       };
     }
     return {
       authorized: true,
+      isMockProvider: true,
       requiresLiveProbe: true,
       provider,
       credentialType: "local_test_harness",
       searchBaseUrl: baseUrl.replace(/\/+$/, ""),
     };
   }
-  if (provider === "google_custom_search") {
-    const apiKey = String(auth.apiKey || "").trim();
-    const cx = String(auth.cx || "").trim();
-    if (apiKey.length < 16 || cx.length < 8) {
-      return { authorized: false, reason: unavailableMsg };
-    }
-    return {
-      authorized: true,
-      requiresLiveProbe: true,
-      provider,
-      credentialType: "google_custom_search_api",
-      searchBaseUrl: null,
-    };
-  }
-  return { authorized: false, reason: unavailableMsg };
+  return {
+    authorized: false,
+    diagnosticStage: provider
+      ? DIAGNOSTIC_STAGES.PROVIDER_AUTHORIZATION_FAILED
+      : DIAGNOSTIC_STAGES.PROVIDER_NOT_CONFIGURED,
+    reason: unavailableMsg,
+  };
 }
 
 export async function verifySearchProviderAccess(auth, { fetchImpl = globalThis.fetch } = {}) {
@@ -105,7 +132,8 @@ export async function verifySearchProviderAccess(auth, { fetchImpl = globalThis.
   if (typeof fetchImpl !== "function") {
     return {
       authorized: false,
-      reason: "Unattended Google searching is unavailable: HTTP verification client is unavailable.",
+      diagnosticStage: DIAGNOSTIC_STAGES.PROVIDER_AUTHORIZATION_FAILED,
+      reason: "Unattended search is unavailable: HTTP verification client is unavailable.",
     };
   }
 
@@ -115,6 +143,7 @@ export async function verifySearchProviderAccess(auth, { fetchImpl = globalThis.
       if (!resp?.ok) {
         return {
           authorized: false,
+          diagnosticStage: DIAGNOSTIC_STAGES.PROVIDER_AUTHORIZATION_FAILED,
           reason: `Local mock search provider authorization check failed (HTTP ${resp?.status || "error"}).`,
         };
       }
@@ -122,21 +151,8 @@ export async function verifySearchProviderAccess(auth, { fetchImpl = globalThis.
       if (data?.authorized !== true) {
         return {
           authorized: false,
+          diagnosticStage: DIAGNOSTIC_STAGES.PROVIDER_AUTHORIZATION_FAILED,
           reason: "Local mock search provider did not confirm authorization.",
-        };
-      }
-      return { ...pre, verified: true };
-    }
-
-    if (pre.provider === "google_custom_search") {
-      const probeUrl = `https://www.googleapis.com/customsearch/v1?key=${encodeURIComponent(
-        auth.apiKey
-      )}&cx=${encodeURIComponent(auth.cx)}&q=test&num=1`;
-      const resp = await fetchImpl(probeUrl);
-      if (!resp?.ok) {
-        return {
-          authorized: false,
-          reason: `Google Custom Search API authorization failed (HTTP ${resp?.status || "error"}).`,
         };
       }
       return { ...pre, verified: true };
@@ -144,11 +160,41 @@ export async function verifySearchProviderAccess(auth, { fetchImpl = globalThis.
   } catch (err) {
     return {
       authorized: false,
+      diagnosticStage: DIAGNOSTIC_STAGES.PROVIDER_AUTHORIZATION_FAILED,
       reason: `Search-provider authorization verification failed: ${err instanceof Error ? err.message : String(err)}`,
     };
   }
 
-  return { authorized: false, reason: "Unsupported search provider." };
+  return {
+    authorized: false,
+    diagnosticStage: DIAGNOSTIC_STAGES.PROVIDER_NOT_CONFIGURED,
+    reason: "Unsupported search provider.",
+  };
+}
+
+export function createSearchProviderAdapter({ provider, searchBaseUrl = null, googleDomain = "google.com" } = {}) {
+  const isMock = provider === "local_mock_search_provider" && isLocalMockOrigin(searchBaseUrl);
+  const cleanMockBase = isMock ? String(searchBaseUrl).replace(/\/+$/, "") : null;
+  const cleanDomain = String(googleDomain || "google.com").replace(/^www\./, "");
+  return {
+    provider: provider || null,
+    isMock,
+    searchBaseUrl: cleanMockBase,
+    buildSearchUrl(keyword) {
+      if (isMock && cleanMockBase) {
+        return `${cleanMockBase}/search?q=${encodeURIComponent(keyword)}`;
+      }
+      return `https://www.${cleanDomain}/search?q=${encodeURIComponent(keyword)}`;
+    },
+    isAllowedNavigationUrl(rawUrl) {
+      if (!rawUrl) return false;
+      if (isMock && cleanMockBase) {
+        // Mock authorization NEVER unlocks live Google navigation
+        return String(rawUrl).toLowerCase().startsWith(cleanMockBase.toLowerCase());
+      }
+      return classifyGoogleTabUrl(rawUrl).eligible;
+    },
+  };
 }
 
 function classifyGoogleTabUrl(rawUrl, { authorizedSearchBaseUrl = null } = {}) {
@@ -229,6 +275,12 @@ function validateGoogleSearchPageIdentity({
   const cleanExpectedDomain = String(expectedGoogleDomain || "google.com").toLowerCase().replace(/^www\./, "");
   const matchesMockOrigin =
     Boolean(authorizedSearchBaseUrl) && pageUrl.toLowerCase().startsWith(authorizedSearchBaseUrl.toLowerCase());
+  if (authorizedSearchBaseUrl && !matchesMockOrigin) {
+    return {
+      ok: false,
+      error: `Mock search provider cannot inspect non-mock URL '${pageUrl}'.`,
+    };
+  }
   if (!matchesMockOrigin && host !== cleanExpectedDomain && !host.endsWith(`.${cleanExpectedDomain}`)) {
     return {
       ok: false,
@@ -464,18 +516,27 @@ export function createSequentialAssistedRunner({
           "Content script SERP read"
         );
         if (!resp || resp.ok === false) {
-          throw new Error(resp?.error || "Content script failed reading search page.");
+          throw Object.assign(new Error(resp?.error || "Content script failed reading search page."), {
+            diagnosticStage: DIAGNOSTIC_STAGES.CONTENT_SCRIPT_UNAVAILABLE,
+          });
+        }
+        if (resp.readyState === "loading") {
+          throw Object.assign(new Error("Search page document is still loading."), {
+            diagnosticStage: DIAGNOSTIC_STAGES.TAB_NAVIGATION_FAILED,
+          });
         }
         return {
           html: resp.html || "",
           pageUrl: resp.pageUrl || "",
+          readyState: resp.readyState || "complete",
           navigationStartMs: resp.navigationStartMs ?? null,
         };
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         if (/receiving end does not exist|could not establish connection/i.test(msg)) {
-          throw new Error(
-            `Content script is not active on Tab #${tabId}. Refresh that Google Search tab once in Chrome, then click 'Inspect Current Page'.`
+          throw Object.assign(
+            new Error(`Content script is unavailable on Tab #${tabId}. Refresh the search tab and click Resume.`),
+            { diagnosticStage: DIAGNOSTIC_STAGES.CONTENT_SCRIPT_UNAVAILABLE }
           );
         }
         throw err;
@@ -509,12 +570,15 @@ export function createSequentialAssistedRunner({
     let mutated = false;
     if (!activeOperation && session.activeOperation) {
       session.activeOperation = null;
+      session.processingPageKey = null;
       if (
         session.status === ASSISTED_STATES.AWAITING_USER_SEARCH ||
         session.status === ASSISTED_STATES.AWAITING_TAB
       ) {
         session.status = ASSISTED_STATES.PAUSED;
-        session.lastError = "Previous assisted operation was interrupted by extension reload/restart. Click Resume or Stop.";
+        session.executionState = EXECUTION_STATES.PAUSED;
+        session.failedStage = DIAGNOSTIC_STAGES.SESSION_RECOVERY_REQUIRED;
+        session.lastError = "Previous operation was interrupted by extension reload/restart. Click Resume or Stop.";
       }
       mutated = true;
     }
@@ -600,22 +664,13 @@ export function createSequentialAssistedRunner({
         session.restrictionStatus = RESTRICTION_STATES.VERIFICATION_REQUIRED;
       }
       session.status = ASSISTED_STATES.AWAITING_USER_SEARCH;
+      session.executionState = EXECUTION_STATES.READY;
       session.lastError = null;
-      session.manualInstruction = `Selected Tab #${numericTabId}. Click 'Search Current Keyword' or search '${session.queue[session.currentIndex]?.keyword || ""}' with GS Location Changer active.`;
+      session.manualInstruction = `Selected Tab #${numericTabId} for '${session.queue[session.currentIndex]?.keyword || ""}'.`;
       session.updatedAt = new Date().toISOString();
       await saveSession(session);
       return { ok: true, session };
     }, { timeoutMs: 15000 });
-
-    if (!res?.ok || !autoResume || !res.session?.unattendedAuthorized) {
-      return res;
-    }
-    if (res.session.nextPageUrl) {
-      const nextPageRes = await openNextPageSearch();
-      return nextPageRes?.ok ? { ok: true, resumedNavigation: true, session: nextPageRes.session } : res;
-    }
-    const openRes = await openKeywordSearch({ userInitiated: false });
-    return openRes?.ok ? { ok: true, resumedNavigation: true, session: openRes.session } : res;
   }
 
   async function startSession({
@@ -708,6 +763,16 @@ export function createSequentialAssistedRunner({
 
       const providerAuthCheck = await verifySearchProviderAccess(searchProviderAuth, { fetchImpl });
       const authBaseUrl = providerAuthCheck.authorized ? providerAuthCheck.searchBaseUrl : null;
+      if (unattended && !providerAuthCheck.authorized) {
+        releaseSearchLock();
+        return {
+          ok: false,
+          blocked: true,
+          failedStage: providerAuthCheck.diagnosticStage || DIAGNOSTIC_STAGES.PROVIDER_NOT_CONFIGURED,
+          diagnosticStage: providerAuthCheck.diagnosticStage || DIAGNOSTIC_STAGES.PROVIDER_NOT_CONFIGURED,
+          error: providerAuthCheck.reason,
+        };
+      }
 
       let selectedTab = null;
       if (tabId !== null && tabId !== undefined && Number.isInteger(Number(tabId))) {
@@ -746,7 +811,14 @@ export function createSequentialAssistedRunner({
       const sandboxAutoOk = Boolean(
         autoApproveSandboxUpdates &&
           sheetMode === "sandbox" &&
-          sandboxConfirmation?.approved === true
+          sandboxConfirmation?.approved === true &&
+          sandboxConfirmation?.spreadsheetId &&
+          sandboxConfirmation.spreadsheetId === activeSheetConfig?.spreadsheetId &&
+          String(sandboxConfirmation.worksheetId ?? "") === String(activeSheetConfig?.worksheetId ?? "") &&
+          sandboxConfirmation.reportingDate === resolvedReportingDate &&
+          (!sandboxConfirmation.keywordColumn || sandboxConfirmation.keywordColumn === activeSheetConfig?.keywordColumn) &&
+          (!sandboxConfirmation.serpColumn || sandboxConfirmation.serpColumn === activeSheetConfig?.serpColumn) &&
+          (!sandboxConfirmation.latestDateColumn || sandboxConfirmation.latestDateColumn === activeSheetConfig?.latestDateColumn)
       );
 
       const session = {
@@ -766,6 +838,12 @@ export function createSequentialAssistedRunner({
           : null,
         authorizationNotice,
         autoApproveSandboxUpdates: sandboxAutoOk,
+        sandboxBinding: sandboxAutoOk ? { ...sandboxConfirmation } : null,
+        isMockProvider: Boolean(providerAuthCheck.isMockProvider),
+        executionState: unattendedAuthorized ? EXECUTION_STATES.STARTING : EXECUTION_STATES.READY,
+        failedStage: null,
+        processingPageKey: null,
+        lastProcessedPageKey: null,
         directSheetConfig: isDirectMode ? activeSheetConfig : null,
         targetDomain: cleanDomain,
         locationId: location ? location.locationId : null,
@@ -820,10 +898,8 @@ export function createSequentialAssistedRunner({
         sheetUpdateStatus: autoUpdateSheet ? "Preview will be prepared on completion" : "Disabled",
         lastError: null,
         manualInstruction: unattendedAuthorized
-          ? `Authorized unattended search (${providerAuthCheck.provider}) ready for '${queue[0].keyword}'.`
-          : selectedTab
-            ? `Unattended Google search unavailable (no provider authorization). Click 'Search Current Keyword' to search '${queue[0].keyword}' in Tab #${selectedTab.id}.`
-            : `Unattended Google search unavailable (no provider authorization). Click 'Search Current Keyword' to open Google Search for '${queue[0].keyword}'.`,
+          ? `Authorized search (${providerAuthCheck.provider}) starting for '${queue[0].keyword}'.`
+          : `Manual inspection mode active for '${queue[0].keyword}' (no unattended search provider configured).`,
         queue,
         createdAt: new Date().toISOString(),
         updatedAt: new Date().toISOString(),
@@ -842,7 +918,26 @@ export function createSequentialAssistedRunner({
     }
 
     const openRes = await openKeywordSearch({ userInitiated: false });
-    return openRes?.ok ? { ok: true, startedNavigation: true, session: openRes.session } : startRes;
+    if (!openRes?.ok) {
+      const failed = {
+        ...startRes.session,
+        status: ASSISTED_STATES.STOPPED,
+        executionState: EXECUTION_STATES.FAILED,
+        failedStage: openRes?.failedStage || DIAGNOSTIC_STAGES.TAB_NAVIGATION_FAILED,
+        lastError: openRes?.error || "Failed to initiate first keyword search.",
+        updatedAt: new Date().toISOString(),
+      };
+      releaseSearchLock();
+      await saveSession(failed).catch(() => {});
+      return {
+        ok: false,
+        failedStage: failed.failedStage,
+        diagnosticStage: failed.failedStage,
+        error: failed.lastError,
+        session: failed,
+      };
+    }
+    return { ok: true, startedNavigation: true, session: openRes.session };
   }
 
   async function prepareSheetPreviewForTask(session, completedTask) {
@@ -1065,15 +1160,26 @@ export function createSequentialAssistedRunner({
       } catch {
         await assertOperationStillValid(op, session.sessionId);
         session.status = ASSISTED_STATES.PAUSED;
-        session.lastError = `[Stage: tab_lookup] Dedicated Tab #${session.tabId} was closed. Select a Google Search tab and click Resume.`;
+        session.executionState = EXECUTION_STATES.PAUSED;
+        session.failedStage = DIAGNOSTIC_STAGES.TAB_NAVIGATION_FAILED;
+        session.lastError = `[Stage: ${DIAGNOSTIC_STAGES.TAB_NAVIGATION_FAILED}] Dedicated Tab #${session.tabId} was closed. Click Resume to reopen.`;
         await saveSession(session);
-        return { ok: false, failedStage: "tab_lookup", error: session.lastError, session };
+        return { ok: false, failedStage: DIAGNOSTIC_STAGES.TAB_NAVIGATION_FAILED, error: session.lastError, session };
       }
       await assertOperationStillValid(op, session.sessionId);
 
+      // Deduplicate same page processing across event handler & loop
+      const candidatePageUrl = liveTab?.url || "";
+      const candidatePageKey = `${session.sessionId}::${session.currentIndex}::${session.currentPageNumber}::${candidatePageUrl}`;
+      if (payload?.dedupeNavigation && session.lastProcessedPageKey === candidatePageKey) {
+        return { ok: true, deduplicated: true, session };
+      }
+
+      session.executionState = EXECUTION_STATES.EXTRACTING_RANKINGS;
+
       // Stage: Read existing permitted search page DOM via content script (no Chrome debugger)
       let pageHtml = "";
-      let pageUrl = liveTab?.url || "";
+      let pageUrl = candidatePageUrl;
       try {
         const readRes = await readSerpPageFromTab(session.tabId);
         await assertOperationStillValid(op, session.sessionId);
@@ -1082,10 +1188,13 @@ export function createSequentialAssistedRunner({
       } catch (err) {
         if (err?.isCancelledOp) throw err;
         await assertOperationStillValid(op, session.sessionId);
+        const stage = err?.diagnosticStage || DIAGNOSTIC_STAGES.CONTENT_SCRIPT_UNAVAILABLE;
         session.status = ASSISTED_STATES.PAUSED;
-        session.lastError = `[Stage: read_page] ${err instanceof Error ? err.message : String(err)}`;
+        session.executionState = EXECUTION_STATES.PAUSED;
+        session.failedStage = stage;
+        session.lastError = `[Stage: ${stage}] ${err instanceof Error ? err.message : String(err)}`;
         await saveSession(session);
-        return { ok: false, failedStage: "read_page", error: session.lastError, session };
+        return { ok: false, failedStage: stage, error: session.lastError, session };
       }
 
       // Stage: Verify Google search URL, domain, query identity, and pagination sequence
@@ -1111,15 +1220,18 @@ export function createSequentialAssistedRunner({
         });
         if (pageIdCheck.blocked) {
           session.status = ASSISTED_STATES.CAPTCHA_PAUSED;
+          session.executionState = EXECUTION_STATES.BLOCKED;
+          session.failedStage = DIAGNOSTIC_STAGES.SEARCH_RESTRICTED;
           session.restrictionStatus = RESTRICTION_STATES.SEARCH_RESTRICTED;
-          session.lastError = `[Stage: page_identity] ${pageIdCheck.error}`;
+          session.lastError = `[Stage: ${DIAGNOSTIC_STAGES.SEARCH_RESTRICTED}] ${pageIdCheck.error}`;
           await saveSession(session);
-          return { ok: false, failedStage: "page_identity", diagnostics: session.lastDiagnostics, captchaPaused: true, error: session.lastError, session };
+          return { ok: false, failedStage: DIAGNOSTIC_STAGES.SEARCH_RESTRICTED, diagnostics: session.lastDiagnostics, captchaPaused: true, error: session.lastError, session };
         }
         session.restrictionStatus = RESTRICTION_STATES.VERIFICATION_REQUIRED;
-        session.lastError = `[Stage: page_identity] ${pageIdCheck.error}`;
+        session.failedStage = DIAGNOSTIC_STAGES.PAGINATION_FAILED;
+        session.lastError = `[Stage: ${DIAGNOSTIC_STAGES.PAGINATION_FAILED}] ${pageIdCheck.error}`;
         await saveSession(session);
-        return { ok: false, failedStage: "page_identity", diagnostics: session.lastDiagnostics, error: session.lastError, session };
+        return { ok: false, failedStage: DIAGNOSTIC_STAGES.PAGINATION_FAILED, diagnostics: session.lastDiagnostics, error: session.lastError, session };
       }
 
       const parsed = parseGoogleSerpHtml({ html: pageHtml, pageUrl });
@@ -1134,7 +1246,9 @@ export function createSequentialAssistedRunner({
             ? RESTRICTION_STATES.AMBIGUOUS
             : RESTRICTION_STATES.VERIFICATION_REQUIRED;
         session.status = isConfirmedRestriction ? ASSISTED_STATES.CAPTCHA_PAUSED : ASSISTED_STATES.PAUSED;
-        session.lastError = `[Stage: captcha_check] [${cls}] ${parsed.blockReason || "CAPTCHA or access restriction detected."}`;
+        session.executionState = isConfirmedRestriction ? EXECUTION_STATES.BLOCKED : EXECUTION_STATES.PAUSED;
+        session.failedStage = DIAGNOSTIC_STAGES.SEARCH_RESTRICTED;
+        session.lastError = `[Stage: ${DIAGNOSTIC_STAGES.SEARCH_RESTRICTED}] [${cls}] ${parsed.blockReason || "CAPTCHA or access restriction detected."}`;
         session.lastDiagnostics = buildSearchDiagnostics({
           tabId: session.tabId,
           operationId: op.operationId,
@@ -1143,15 +1257,15 @@ export function createSequentialAssistedRunner({
           classification: cls,
           reason: parsed.blockReason,
           evidenceCategory: parsed.evidenceCategory || "dom_classification",
-          failedStage: "captcha_check",
+          failedStage: DIAGNOSTIC_STAGES.SEARCH_RESTRICTED,
         });
         session.manualInstruction = isConfirmedRestriction
-          ? "Google displayed a CAPTCHA or traffic warning. No automatic retry will run. Preserve completed results; resolve access manually before resuming."
-          : "Search page could not be verified as normal Google results. Check the tab and resolve any prompt/interstitial before retrying.";
+          ? "Search provider displayed a CAPTCHA or traffic warning. No automatic retry will run. Preserve completed results; resolve access manually before resuming."
+          : "Search page could not be verified as normal results. Check the tab and resolve any prompt/interstitial before resuming.";
         await saveSession(session);
         return {
           ok: false,
-          failedStage: "captcha_check",
+          failedStage: DIAGNOSTIC_STAGES.SEARCH_RESTRICTED,
           classification: cls,
           diagnostics: session.lastDiagnostics,
           captchaPaused: isConfirmedRestriction,
@@ -1183,8 +1297,10 @@ export function createSequentialAssistedRunner({
 
       if ((!session.isDirectMode || hasExpectedLocation) && googleFooter.status === GOOGLE_LOCATION_STATUSES.MISMATCH) {
         session.status = ASSISTED_STATES.PAUSED;
+        session.executionState = EXECUTION_STATES.PAUSED;
+        session.failedStage = DIAGNOSTIC_STAGES.LOCATION_MISMATCH;
         session.restrictionStatus = RESTRICTION_STATES.VERIFICATION_REQUIRED;
-        session.lastError = `[Stage: google_location] ${googleFooter.error || `Displayed Google location '${googleFooter.detectedLocation}' conflicts with intended location '${session.expectedLocation}'. Update GS Location Changer and reload the search page.`}`;
+        session.lastError = `[Stage: ${DIAGNOSTIC_STAGES.LOCATION_MISMATCH}] ${googleFooter.error || `Displayed Google location '${googleFooter.detectedLocation}' conflicts with intended location '${session.expectedLocation}'. Update GS Location Changer and reload the search page.`}`;
         session.locationStatusLabel = `Conflict: ${googleFooter.detectedLocation} vs ${session.expectedLocation}`;
         session.lastDiagnostics = buildSearchDiagnostics({
           tabId: session.tabId,
@@ -1194,25 +1310,33 @@ export function createSequentialAssistedRunner({
           classification: googleFooter.status,
           reason: session.lastError,
           evidenceCategory: "google_footer",
-          failedStage: "google_location",
+          failedStage: DIAGNOSTIC_STAGES.LOCATION_MISMATCH,
         });
         await saveSession(session);
-        return { ok: false, failedStage: "google_location", locationConflict: true, diagnostics: session.lastDiagnostics, error: session.lastError, session };
+        return { ok: false, failedStage: DIAGNOSTIC_STAGES.LOCATION_MISMATCH, locationConflict: true, diagnostics: session.lastDiagnostics, error: session.lastError, session };
       }
 
       if (!parsed.ok || parsed.parsingError) {
-        session.lastError = `[Stage: serp_parse] ${parsed.parsingError || "Failed parsing search results."}`;
-        session.manualInstruction = "Search page parsing failed. Reload the Google Search tab and click 'Inspect Page'.";
+        session.status = ASSISTED_STATES.PAUSED;
+        session.executionState = EXECUTION_STATES.PAUSED;
+        session.failedStage = DIAGNOSTIC_STAGES.PARSING_FAILED;
+        session.lastError = `[Stage: ${DIAGNOSTIC_STAGES.PARSING_FAILED}] ${parsed.parsingError || "Failed parsing search results."}`;
+        session.manualInstruction = "Search page parsing failed. Reload the search tab and click Resume.";
         await saveSession(session);
-        return { ok: false, failedStage: "serp_parse", error: session.lastError, session };
+        return { ok: false, failedStage: DIAGNOSTIC_STAGES.PARSING_FAILED, error: session.lastError, session };
       }
 
       if (parsed.results.length === 0 && !parsed.confirmedEmpty) {
-        session.lastError = `[Stage: serp_parse] Extracted 0 organic results from Google Search page (not a confirmed empty SERP). Ensure results finished loading before advancing.`;
-        session.manualInstruction = "0 organic results were extracted on this page. Wait for Google results to finish loading, then click 'Inspect Page' (or 'Skip' if no organic results exist).";
+        session.status = ASSISTED_STATES.PAUSED;
+        session.executionState = EXECUTION_STATES.PAUSED;
+        session.failedStage = DIAGNOSTIC_STAGES.PARSING_FAILED;
+        session.lastError = `[Stage: ${DIAGNOSTIC_STAGES.PARSING_FAILED}] Extracted 0 organic results from search page (not a confirmed empty SERP). Ensure results finished loading before advancing.`;
+        session.manualInstruction = "0 organic results were extracted on this page. Ensure results loaded completely, then click Resume.";
         await saveSession(session);
-        return { ok: false, failedStage: "serp_parse", zeroResults: true, error: session.lastError, session };
+        return { ok: false, failedStage: DIAGNOSTIC_STAGES.PARSING_FAILED, zeroResults: true, error: session.lastError, session };
       }
+
+      session.lastProcessedPageKey = candidatePageKey;
 
       session.restrictionStatus = RESTRICTION_STATES.NORMAL;
       session.lastDiagnostics = null;
@@ -1259,7 +1383,8 @@ export function createSequentialAssistedRunner({
         currentTask.googleLocationSource = googleFooter.locationSource || "External (GS Location Changer)";
         currentTask.googleLocationSourceType = googleFooter.locationSourceType || "unknown";
         currentTask.googleDetectedLocation = session.googleDisplayedLocation;
-        currentTask.isLiveVerified = true;
+        currentTask.isMockResult = Boolean(session.isMockProvider);
+        currentTask.isLiveVerified = !session.isMockProvider;
         currentTask.clientId = session.clientId;
         currentTask.locationId = session.locationId;
         currentTask.jobId = session.sessionId;
@@ -1300,6 +1425,7 @@ export function createSequentialAssistedRunner({
           }
         }
 
+        session.executionState = EXECUTION_STATES.UPDATING_SPREADSHEET;
         const sheetRes = await prepareSheetPreviewForTask(session, currentTask);
         await assertOperationStillValid(op, session.sessionId);
         currentTask.sheetUpdateStatus = sheetRes.status;
@@ -1377,9 +1503,11 @@ export function createSequentialAssistedRunner({
 
         const shouldAutoAdvance = Boolean(payload?.autoAdvance);
         if (shouldAutoAdvance) {
+          session.executionState = EXECUTION_STATES.ADVANCING_KEYWORD;
           const nextIdx = session.currentIndex + 1;
           if (nextIdx >= session.queue.length) {
             session.status = ASSISTED_STATES.COMPLETED;
+            session.executionState = EXECUTION_STATES.COMPLETED;
             session.manualInstruction = `Completed all ${session.queue.length} keywords. Last result: '${currentTask.keyword}' (${isRanked ? `#${currentTask.position}` : "NA"}).`;
             releaseSearchLock();
           } else {
@@ -1391,13 +1519,15 @@ export function createSequentialAssistedRunner({
             session.nextPageUrl = null;
             session.checkedResults = 0;
             session.status = ASSISTED_STATES.AWAITING_USER_SEARCH;
-            session.manualInstruction = `Recorded '${currentTask.keyword}' (${isRanked ? `#${currentTask.position}` : "NA"}). Click 'Search Current Keyword' for '${session.queue[nextIdx].keyword}'.`;
+            session.executionState = EXECUTION_STATES.READY;
+            session.manualInstruction = `Recorded '${currentTask.keyword}' (${isRanked ? `#${currentTask.position}` : "NA"}). Advancing to '${session.queue[nextIdx].keyword}'.`;
           }
         } else {
           session.status = isRanked ? ASSISTED_STATES.TARGET_FOUND : ASSISTED_STATES.KEYWORD_COMPLETED;
+          session.executionState = EXECUTION_STATES.ADVANCING_KEYWORD;
           session.manualInstruction = isRanked
-            ? `Target found at organic position #${currentTask.position}. Review preview or click 'Next Keyword'.`
-            : `Confirmed Not Found within ${calc.checkedResults} verified results. Click 'Next Keyword' to proceed.`;
+            ? `Target found at organic position #${currentTask.position}.`
+            : `Confirmed Not Found within ${calc.checkedResults} verified results.`;
         }
         session.updatedAt = new Date().toISOString();
         await saveSession(session);
@@ -1498,6 +1628,7 @@ export function createSequentialAssistedRunner({
         return { ok: true, session };
       }
       session.status = ASSISTED_STATES.PAUSED;
+      session.executionState = EXECUTION_STATES.PAUSED;
       if (session.restrictionStatus !== RESTRICTION_STATES.SEARCH_RESTRICTED) {
         session.restrictionStatus = RESTRICTION_STATES.PAUSED;
       }
@@ -1543,7 +1674,9 @@ export function createSequentialAssistedRunner({
       }
       if (searchLock && !searchLock.owner) searchLock.owner = "assisted";
       session.status = ASSISTED_STATES.AWAITING_USER_SEARCH;
+      session.executionState = EXECUTION_STATES.READY;
       session.restrictionStatus = RESTRICTION_STATES.VERIFICATION_REQUIRED;
+      session.failedStage = null;
       session.lastError = null;
       session.updatedAt = new Date().toISOString();
       await saveSession(session);
@@ -1553,12 +1686,28 @@ export function createSequentialAssistedRunner({
     if (!res?.ok || !autoResume || !res.session?.unattendedAuthorized) {
       return res;
     }
-    if (res.session.nextPageUrl) {
-      const nextPageRes = await openNextPageSearch();
-      return nextPageRes?.ok ? { ok: true, resumedNavigation: true, session: nextPageRes.session } : res;
+    const navRes = res.session.nextPageUrl
+      ? await openNextPageSearch()
+      : await openKeywordSearch({ userInitiated: false });
+    if (!navRes?.ok) {
+      const failed = {
+        ...res.session,
+        status: ASSISTED_STATES.PAUSED,
+        executionState: EXECUTION_STATES.FAILED,
+        failedStage: navRes?.failedStage || DIAGNOSTIC_STAGES.TAB_NAVIGATION_FAILED,
+        lastError: navRes?.error || "Failed to resume search navigation.",
+        updatedAt: new Date().toISOString(),
+      };
+      await saveSession(failed).catch(() => {});
+      return {
+        ok: false,
+        failedStage: failed.failedStage,
+        diagnosticStage: failed.failedStage,
+        error: failed.lastError,
+        session: failed,
+      };
     }
-    const openRes = await openKeywordSearch({ userInitiated: false });
-    return openRes?.ok ? { ok: true, resumedNavigation: true, session: openRes.session } : res;
+    return { ok: true, resumedNavigation: true, session: navRes.session };
   }
 
   async function stopSession() {
@@ -1585,10 +1734,12 @@ export function createSequentialAssistedRunner({
     }
 
     session.status = ASSISTED_STATES.STOPPED;
+    session.executionState = EXECUTION_STATES.STOPPED;
     session.activeOperation = null;
+    session.processingPageKey = null;
     session.cancellationRequestedAt = new Date().toISOString();
     session.lastError = null;
-    session.manualInstruction = "Session stopped safely. Completed results were preserved. Click 'Start Assisted' to start a new session.";
+    session.manualInstruction = "Session stopped safely. Completed results were preserved. Click Start to run a new session.";
     session.updatedAt = new Date().toISOString();
     releaseSearchLock();
     await saveSession(session).catch(() => {});
@@ -1626,10 +1777,21 @@ export function createSequentialAssistedRunner({
         return { ok: false, error: "No remaining keywords in queue.", session };
       }
 
-      const cleanDomain = String(session.locationConfig?.googleDomain || "google.com").replace(/^www\./, "");
-      const searchUrl = session.searchProvider?.searchBaseUrl
-        ? `${session.searchProvider.searchBaseUrl}/search?q=${encodeURIComponent(currentTask.keyword)}`
-        : `https://www.${cleanDomain}/search?q=${encodeURIComponent(currentTask.keyword)}`;
+      const adapter = createSearchProviderAdapter({
+        provider: session.searchProvider?.provider,
+        searchBaseUrl: session.searchProvider?.searchBaseUrl || null,
+        googleDomain: session.locationConfig?.googleDomain || "google.com",
+      });
+      const searchUrl = adapter.buildSearchUrl(currentTask.keyword);
+      if (!adapter.isAllowedNavigationUrl(searchUrl)) {
+        return {
+          ok: false,
+          failedStage: DIAGNOSTIC_STAGES.PROVIDER_AUTHORIZATION_FAILED,
+          error: "Blocked navigation: search URL is outside the authorized provider scope.",
+          session,
+        };
+      }
+      session.executionState = EXECUTION_STATES.SEARCHING;
 
       let targetTab = null;
       if (session.tabId !== null && session.tabId !== undefined && chromeApi?.tabs?.get) {
@@ -1674,6 +1836,7 @@ export function createSequentialAssistedRunner({
       }
 
       session.status = ASSISTED_STATES.AWAITING_USER_SEARCH;
+      session.executionState = EXECUTION_STATES.WAITING_FOR_RESULTS;
       session.lastError = null;
       session.manualInstruction = `Searching '${currentTask.keyword}' in Tab #${session.tabId}... Results will be inspected automatically when loaded.`;
       session.updatedAt = new Date().toISOString();
@@ -1752,6 +1915,7 @@ export function createSequentialAssistedRunner({
     }
     const inspectRes = await inspectCurrentTabPage({
       autoAdvance: true,
+      dedupeNavigation: true,
       autoExecuteSandbox: Boolean(session.unattendedAuthorized && session.autoApproveSandboxUpdates),
     });
     if (session.unattendedAuthorized === true && inspectRes?.ok) {

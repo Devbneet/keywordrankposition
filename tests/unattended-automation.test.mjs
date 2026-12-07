@@ -2,15 +2,26 @@ import assert from "node:assert/strict";
 import http from "node:http";
 import test from "node:test";
 
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { handleRuntimeMessage } from "../background/service-worker.js";
 import { createClientStorage } from "../modules/clients/client-storage.js";
 import { createHistoryStorage } from "../modules/history/history-storage.js";
 import { TASK_STATUSES } from "../modules/jobs/job-state.js";
 import {
   ASSISTED_STATES,
+  createSearchProviderAdapter,
   createSequentialAssistedRunner,
+  DIAGNOSTIC_STAGES,
+  EXECUTION_STATES,
   validateSearchProviderAuthorization,
   verifySearchProviderAccess,
 } from "../modules/jobs/sequential-assisted-runner.js";
+import { MESSAGE_TYPES } from "../utils/messages.js";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const ROOT = path.resolve(__dirname, "..");
 import { createGoogleAuthClient, READONLY_SHEETS_SCOPE } from "../modules/sheets/google-auth.js";
 import { createSheetBackupManager } from "../modules/sheets/sheet-backup-manager.js";
 import { createSheetReader } from "../modules/sheets/sheet-reader.js";
@@ -57,6 +68,9 @@ function createLocalServerChrome({ baseUrl }) {
 
   return {
     _store: store,
+    runtime: {
+      getManifest: () => JSON.parse(fs.readFileSync(path.join(ROOT, "manifest.json"), "utf8")),
+    },
     storage: {
       local: {
         async get(keys) {
@@ -104,15 +118,15 @@ function createLocalServerChrome({ baseUrl }) {
   };
 }
 
-test("Search-provider authorization rejects local booleans/checkboxes and requires genuine provider verification", async () => {
+test("Search-provider authorization removes obsolete Custom Search API, rejects local flags, and fails Start cleanly without active session", async () => {
   assert.equal(validateSearchProviderAuthorization(null).authorized, false);
   assert.equal(validateSearchProviderAuthorization(true).authorized, false);
   assert.equal(validateSearchProviderAuthorization({ userConfirmed: true, verifiedByProvider: true }).authorized, false);
   assert.equal(
     validateSearchProviderAuthorization({
       provider: "google_custom_search",
-      apiKey: "short",
-      cx: "cx",
+      apiKey: "AIzaSyTestKey1234567890",
+      cx: "1234567890:abc",
     }).authorized,
     false
   );
@@ -124,43 +138,37 @@ test("Search-provider authorization rejects local booleans/checkboxes and requir
     false
   );
 
-  // Google Custom Search API rejected when HTTP returns 403
-  const gcsDenied = await verifySearchProviderAccess(
-    { provider: "google_custom_search", apiKey: "AIzaSyTestKey1234567890", cx: "1234567890:abc" },
-    { fetchImpl: async () => ({ ok: false, status: 403 }) }
-  );
-  assert.equal(gcsDenied.authorized, false);
-  assert.match(gcsDenied.reason, /403/);
-
-  // Google Custom Search API accepted only when provider endpoint verifies HTTP 200
-  const gcsOk = await verifySearchProviderAccess(
-    { provider: "google_custom_search", apiKey: "AIzaSyTestKey1234567890", cx: "1234567890:abc" },
-    { fetchImpl: async () => ({ ok: true, status: 200 }) }
-  );
-  assert.equal(gcsOk.authorized, true);
-  assert.equal(gcsOk.verified, true);
+  // Mock provider adapter strictly isolates mock origin from live google.com
+  const mockAdapter = createSearchProviderAdapter({
+    provider: "local_mock_search_provider",
+    searchBaseUrl: "http://127.0.0.1:4321",
+  });
+  assert.equal(mockAdapter.isAllowedNavigationUrl("http://127.0.0.1:4321/search?q=tsr"), true);
+  assert.equal(mockAdapter.isAllowedNavigationUrl("https://www.google.com/search?q=tsr"), false);
 
   const chromeApi = createLocalServerChrome({ baseUrl: "https://www.google.com" });
-  const storageClient = createStorageClient(chromeApi.storage.local);
-  const runner = createSequentialAssistedRunner({ chromeApi, storageClient });
+  const startMsgRes = await handleRuntimeMessage(
+    {
+      type: MESSAGE_TYPES.ASSISTED_START,
+      payload: {
+        targetDomain: "tsrcomsupply.com",
+        intendedLocation: "Denver, Colorado, United States",
+        unattended: true,
+        autoStart: true,
+        keywords: [{ keyword: "tsr comsupply", rowPosition: 5 }],
+      },
+    },
+    null,
+    chromeApi
+  );
+  assert.equal(startMsgRes.ok, false);
+  assert.equal(startMsgRes.blocked, true);
+  assert.equal(startMsgRes.failedStage, DIAGNOSTIC_STAGES.PROVIDER_NOT_CONFIGURED);
+  assert.match(startMsgRes.error, /Unattended search is unavailable/i);
 
-  const startRes = await runner.startSession({
-    targetDomain: "tsrcomsupply.com",
-    intendedLocation: "Denver, Colorado",
-    unattended: true,
-    autoStart: true,
-    searchProviderAuth: { localCheckbox: true, verifiedByProvider: true },
-    keywords: [{ keyword: "tsr comsupply", rowPosition: 5 }],
-  });
-  assert.equal(startRes.ok, true);
-  assert.equal(startRes.startedNavigation, undefined);
-  assert.equal(startRes.session.unattendedAuthorized, false);
-  assert.match(startRes.session.authorizationNotice, /Unattended Google searching is unavailable/i);
-
-  const loopRes = await runner.runUnattendedLoop();
-  assert.equal(loopRes.ok, false);
-  assert.equal(loopRes.authorizationUnavailable, true);
-  assert.match(loopRes.error, /Unattended Google searching is unavailable/i);
+  // Must NOT leave an active running session in storage
+  const statusAfter = await handleRuntimeMessage({ type: MESSAGE_TYPES.ASSISTED_GET_STATUS }, null, chromeApi);
+  assert.equal(statusAfter.session, null);
 });
 
 test("Complete 10-step unattended sequential loop executes end-to-end against local mock HTTP search server & sandbox sheet", async () => {
@@ -392,7 +400,15 @@ test("Complete 10-step unattended sequential loop executes end-to-end against lo
       autoUpdateSheet: true,
       sheetMode: "sandbox",
       autoApproveSandboxUpdates: true,
-      sandboxConfirmation: { approved: true },
+      sandboxConfirmation: {
+        approved: true,
+        spreadsheetId: sandboxSheetId,
+        worksheetId: "0",
+        keywordColumn: "C",
+        serpColumn: "G",
+        latestDateColumn: "H",
+        reportingDate: "2026-12-08",
+      },
     });
     assert.equal(startAuto.ok, true);
     assert.equal(startAuto.startedNavigation, true);
@@ -403,9 +419,11 @@ test("Complete 10-step unattended sequential loop executes end-to-end against lo
     assert.equal(loopRes.completed, true);
     assert.equal(loopRes.session.status, ASSISTED_STATES.COMPLETED);
 
-    // Keyword 1: ranked #2 on Page 1
+    // Keyword 1: ranked #2 on Page 1 (marked as mock, never live-verified)
     assert.equal(loopRes.session.queue[0].status, TASK_STATUSES.RANKED);
     assert.equal(loopRes.session.queue[0].position, 2);
+    assert.equal(loopRes.session.queue[0].isMockResult, true);
+    assert.equal(loopRes.session.queue[0].isLiveVerified, false);
 
     // Keyword 2: auto-paginated across 7 results on Page 1 + 3rd result on Page 2 -> position #10
     assert.equal(loopRes.session.queue[1].status, TASK_STATUSES.RANKED);
@@ -415,9 +433,107 @@ test("Complete 10-step unattended sequential loop executes end-to-end against lo
     assert.equal(loopRes.session.queue[2].status, TASK_STATUSES.NOT_FOUND);
     assert.equal(loopRes.session.queue[2].position, null);
 
-    // Sandbox sheet updates executed safely via batchUpdate/values update
-    assert.match(loopRes.session.queue[0].sheetUpdateStatus, /Updated row 5/i);
-    assert.ok(writeCalls.length >= 3);
+    // Mock results cannot be written as verified live rankings
+    assert.match(loopRes.session.queue[0].sheetUpdateStatus, /No eligible verified ranking/i);
+    assert.equal(writeCalls.length, 0);
+    assert.equal(loopRes.session.executionState, EXECUTION_STATES.COMPLETED);
+
+    // Verify sandbox spreadsheet update pipeline executes cleanly on verified live tasks
+    const verifiedTasks = loopRes.session.queue.map((t) => ({
+      ...t,
+      jobId: "sandbox_verify_job",
+      isLiveVerified: true,
+      isMockResult: false,
+      sourceMode: "assisted_external_location",
+    }));
+    const prevRes = await sheetUpdater.generatePreview({
+      clientId: "__direct_session__",
+      job: { jobId: "sandbox_verify_job", clientId: "__direct_session__" },
+      tasks: verifiedTasks,
+      reportingDate: "2026-12-08",
+      directSheetConfig: {
+        spreadsheetId: sandboxSheetId,
+        worksheetId: "0",
+        worksheetName: "Sheet1",
+        keywordColumn: "C",
+        serpColumn: "G",
+        latestDateColumn: "H",
+      },
+    });
+    assert.equal(prevRes.ok, true);
+    const bkpRes = await backupManager.createAndVerifyBackup({
+      clientId: "__direct_session__",
+      spreadsheetId: sandboxSheetId,
+      worksheetId: "0",
+      worksheetName: "Sheet1",
+      jobId: "sandbox_verify_job",
+      approvedPlanFingerprint: prevRes.preview.planFingerprint,
+      preWriteSnapshotFingerprint: prevRes.snapshot.structureFingerprint,
+    });
+    assert.equal(bkpRes.ok, true);
+    const execRes = await sheetUpdater.executeApprovedUpdate({
+      clientId: "__direct_session__",
+      job: { jobId: "sandbox_verify_job", clientId: "__direct_session__" },
+      tasks: verifiedTasks,
+      approvedPreview: prevRes.preview,
+      approvalConfirmation: true,
+      backupId: bkpRes.backup.backupId,
+      reportingDate: "2026-12-08",
+      mode: "sandbox",
+      dryRun: false,
+      directSheetConfig: {
+        spreadsheetId: sandboxSheetId,
+        worksheetId: "0",
+        worksheetName: "Sheet1",
+        keywordColumn: "C",
+        serpColumn: "G",
+        latestDateColumn: "H",
+      },
+    });
+    assert.equal(execRes.ok, true);
+    assert.ok(writeCalls.length >= 1);
+
+    // Verify Pause, Resume, Stop & Service Worker recovery
+    const pauseStart = await runner.startSession({
+      targetDomain: "tsrcomsupply.com",
+      intendedLocation: "Denver, Colorado, United States",
+      unattended: true,
+      autoStart: true,
+      searchProviderAuth: { provider: "local_mock_search_provider", searchBaseUrl: baseUrl },
+      keywords: [{ keyword: "tsr comsupply" }, { keyword: "telecom distributor" }],
+      searchDepth: 50,
+    });
+    assert.equal(pauseStart.ok, true);
+    const paused = await runner.pauseSession();
+    assert.equal(paused.session.executionState, EXECUTION_STATES.PAUSED);
+    const resumed = await runner.resumeSession({ autoResume: true });
+    assert.equal(resumed.ok, true);
+    assert.equal(resumed.resumedNavigation, true);
+    const stopped = await runner.stopSession();
+    assert.equal(stopped.session.executionState, EXECUTION_STATES.STOPPED);
+
+    // Verify 109-keyword queue completes end-to-end without manual clicks
+    const keywords109 = [
+      { keyword: "tsr comsupply" },
+      { keyword: "telecom distributor" },
+      { keyword: "telecom equipment suppliers" },
+      ...Array.from({ length: 106 }, (_, i) => ({ keyword: `tsr comsupply` })),
+    ];
+    const start109 = await runner.startSession({
+      targetDomain: "tsrcomsupply.com",
+      intendedLocation: "Denver, Colorado, United States",
+      unattended: true,
+      autoStart: true,
+      searchProviderAuth: { provider: "local_mock_search_provider", searchBaseUrl: baseUrl },
+      keywords: keywords109,
+      searchDepth: 50,
+    });
+    assert.equal(start109.ok, true);
+    const loop109 = await runner.runUnattendedLoop({ maxSteps: 300 });
+    assert.equal(loop109.ok, true);
+    assert.equal(loop109.completed, true);
+    assert.equal(loop109.session.queue.length, 109);
+    assert.equal(loop109.session.executionState, EXECUTION_STATES.COMPLETED);
 
     // Verify CAPTCHA pauses unattended loop without bypassing
     triggerCaptchaForKw = "telecom distributor";
@@ -459,7 +575,7 @@ test("Complete 10-step unattended sequential loop executes end-to-end against lo
     const locRes = await runner.runUnattendedLoop();
     assert.equal(locRes.ok, false);
     assert.equal(locRes.session.status, ASSISTED_STATES.PAUSED);
-    assert.equal(locRes.failedStage, "google_location");
+    assert.equal(locRes.failedStage, DIAGNOSTIC_STAGES.LOCATION_MISMATCH);
   } finally {
     await new Promise((resolve) => server.close(resolve));
   }

@@ -198,7 +198,7 @@ test("RC.6 integrated workflow: incidental /sorry/index in script passes, Resume
   assert.equal(capRes.ok, false);
   assert.equal(capRes.session.status, ASSISTED_STATES.CAPTCHA_PAUSED);
   assert.equal(capRes.session.restrictionStatus, RESTRICTION_STATES.SEARCH_RESTRICTED);
-  assert.equal(capRes.diagnostics.failedStage, "captcha_check");
+  assert.equal(capRes.diagnostics.failedStage, "SEARCH_RESTRICTED");
 
   const blockedResume = await handleRuntimeMessage({ type: MESSAGE_TYPES.ASSISTED_RESUME }, null, mockChrome);
   assert.equal(blockedResume.ok, false);

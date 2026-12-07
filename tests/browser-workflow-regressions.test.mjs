@@ -289,7 +289,7 @@ test("Pagination with fewer than 10 organic results succeeds without skipped-pag
   await chromeApi.tabs.update(31, { url: "https://www.google.com/search?q=zero+results+kw" });
   const zeroRes = await runner.inspectCurrentTabPage();
   assert.equal(zeroRes.ok, false);
-  assert.equal(zeroRes.failedStage, "serp_parse");
+  assert.equal(zeroRes.failedStage, "PARSING_FAILED");
   assert.equal(zeroRes.zeroResults, true);
   assert.equal(zeroRes.session.currentPageNumber, 1);
 });
@@ -317,7 +317,7 @@ test("GS Location Changer conflict pauses when Google displays India instead of 
 
   const res = await runner.inspectCurrentTabPage();
   assert.equal(res.ok, false);
-  assert.equal(res.failedStage, "google_location");
+  assert.equal(res.failedStage, "LOCATION_MISMATCH");
   assert.equal(res.locationConflict, true);
   assert.equal(res.session.status, ASSISTED_STATES.PAUSED);
   assert.equal(res.session.browserGpsStatus, "External (GS Location Changer)");
