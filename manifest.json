@@ -7,10 +7,7 @@
   "permissions": [
     "storage",
     "tabs",
-    "debugger",
     "identity",
-    "alarms",
-    "notifications",
     "sidePanel"
   ],
   "side_panel": {

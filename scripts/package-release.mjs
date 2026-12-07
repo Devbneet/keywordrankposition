@@ -17,10 +17,9 @@ const outDir = path.join(ROOT, "dist", `digital-minds-rank-tracker-v${versionLab
 const INCLUDE_DIRS = [
   "background",
   "content",
-  "dashboard",
   "icons",
   "modules",
-  "popup",
+  "sidepanel",
   "utils",
 ];
 const INCLUDE_FILES = ["manifest.json"];

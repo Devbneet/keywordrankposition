@@ -71,7 +71,7 @@ test("manifest.json is valid Manifest V3 with minimum Phase 8 read-only permissi
 
   assert.equal(manifest.manifest_version, 3);
   assert.equal(manifest.name, "Digital Minds Rank Tracker");
-  assert.deepEqual(manifest.permissions, ["storage", "tabs", "debugger", "identity", "alarms", "notifications", "sidePanel"]);
+  assert.deepEqual(manifest.permissions, ["storage", "tabs", "identity", "sidePanel"]);
   assert.deepEqual(manifest.host_permissions, ["https://sheets.googleapis.com/*"]);
   assert.equal(manifest.background.service_worker, "background/service-worker.js");
   assert.equal(manifest.background.type, "module");
@@ -119,7 +119,7 @@ test("storage client performs read/write health ping", async () => {
   assert.deepEqual(await storage.get("sampleKey"), {});
 });
 
-test("service worker handles HEALTH_CHECK, STORAGE_SELF_TEST, and OPEN_DASHBOARD", async () => {
+test("service worker handles HEALTH_CHECK and STORAGE_SELF_TEST", async () => {
   const mockChrome = createMockChromeApi();
 
   const health = await handleRuntimeMessage({ type: MESSAGE_TYPES.HEALTH_CHECK }, null, mockChrome);
@@ -130,11 +130,5 @@ test("service worker handles HEALTH_CHECK, STORAGE_SELF_TEST, and OPEN_DASHBOARD
 
   const storageRes = await handleRuntimeMessage({ type: MESSAGE_TYPES.STORAGE_SELF_TEST }, null, mockChrome);
   assert.equal(storageRes.ok, true);
-
-  const dashRes = await handleRuntimeMessage({ type: MESSAGE_TYPES.OPEN_DASHBOARD }, null, mockChrome);
-  assert.equal(dashRes.ok, true);
-  assert.equal(dashRes.reused, false);
-  assert.equal(mockChrome._createdTabs.length, 1);
-  assert.equal(mockChrome._createdTabs[0].url, "chrome-extension://test-id/dashboard/dashboard.html");
 });
 

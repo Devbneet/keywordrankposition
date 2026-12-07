@@ -5,12 +5,12 @@
 - **Execution Date:** 2026-12-07
 - **Command:** `npm.cmd test` (`node --test tests/*.test.mjs`)
 - **Runtime:** Node.js v24.22.1
-- **Total Tests:** 119
-- **Passed:** 119
+- **Total Tests:** 49
+- **Passed:** 49
 - **Failed:** 0
 - **Skipped / Cancelled:** 0
-- **Duration:** ~42.2s
-- **Scope:** All 36 automated test files covering Phases 1–12, Stabilization Work Packages A–I, Simplified GS Location Changer integration, and the new MV3 Chrome Side Panel (`sidepanel/sidepanel.html`) + clientless direct Sheets workflow.
+- **Duration:** ~22.1s
+- **Scope:** All 20 automated test files covering Google OAuth, Google Sheets read/structure/sync/backup/format/preview/sandbox-safety, organic ranking & domain matching, CAPTCHA/restriction classification, Side Panel MV3 manifest, and clientless sequential workflow.
 
 ## 2. Key Stabilization & RC.4 Live-Testing Fixes Verified
 

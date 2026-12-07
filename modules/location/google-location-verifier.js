@@ -2,12 +2,24 @@
  * Inspect Google Search's displayed footer location, source indicator, and CAPTCHA/block state.
  */
 
-import { getCountryPreset, SUPPORTED_COUNTRIES } from "./coordinate-validator.js";
 import {
   GOOGLE_LOCATION_SOURCES,
   GOOGLE_LOCATION_STATUSES,
   GOOGLE_MATCH_CLASSIFICATIONS,
 } from "./location-state.js";
+
+const SUPPORTED_COUNTRIES = {
+  Australia: { code: "au", googleDomain: "google.com.au", defaultLanguage: "en-AU" },
+  "United States": { code: "us", googleDomain: "google.com", defaultLanguage: "en-US" },
+  "United Kingdom": { code: "uk", googleDomain: "google.co.uk", defaultLanguage: "en-GB" },
+  Canada: { code: "ca", googleDomain: "google.ca", defaultLanguage: "en-CA" },
+  India: { code: "in", googleDomain: "google.co.in", defaultLanguage: "en-IN" },
+  "New Zealand": { code: "nz", googleDomain: "google.co.nz", defaultLanguage: "en-NZ" },
+};
+
+function getCountryPreset(country) {
+  return SUPPORTED_COUNTRIES[country] || { code: "us", googleDomain: "google.com", defaultLanguage: "en-US" };
+}
 
 export const GOOGLE_LOCATION_LIMITATION_NOTE =
   "A device-based city match on Google's location footer indicates Google's displayed region only and does not prove exact coordinate-level GPS ranking accuracy.";

@@ -33,7 +33,9 @@ export function createSheetUpdater({
     const allClients = await clientStorage.listClients();
     const locationsByClient = {};
     for (const c of allClients) {
-      locationsByClient[c.clientId] = await locationManager.listLocations(c.clientId);
+      locationsByClient[c.clientId] = locationManager
+        ? await locationManager.listLocations(c.clientId)
+        : await clientStorage.listLocationsByClient(c.clientId);
     }
     if (!locationsByClient[client.clientId]) {
       locationsByClient[client.clientId] = [];

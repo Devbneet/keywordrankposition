@@ -5,9 +5,22 @@
  * formatting metadata strictly read-only without modifying the sheet.
  */
 
-import { DEFAULT_SHEET_COLUMNS, normalizeColumnLetter } from "../clients/client-validator.js";
 import { columnLettersToIndex, indexToColumnLetters } from "./sheet-range-validator.js";
 import { normalizeWorksheetId } from "./spreadsheet-validator.js";
+
+export const DEFAULT_SHEET_COLUMNS = Object.freeze({
+  keywordColumn: "C",
+  searchVolumeColumn: "D",
+  competitionColumn: "E",
+  landingPageColumn: "F",
+  serpColumn: "G",
+  latestDateColumn: "H",
+});
+
+export function normalizeColumnLetter(value, fallback = "") {
+  const clean = String(value || fallback || "").trim().toUpperCase();
+  return /^[A-Z]{1,2}$/.test(clean) ? clean : "";
+}
 
 export const DEFAULT_HEADER_ALIASES = Object.freeze({
   keyword: ["keyword", "keywords", "search query", "query", "target keyword"],

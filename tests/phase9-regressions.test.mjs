@@ -1,10 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { TASK_STATUSES } from "../modules/jobs/job-state.js";
-import { createClientManager } from "../modules/clients/client-manager.js";
 import { createClientStorage } from "../modules/clients/client-storage.js";
-import { createKeywordManager } from "../modules/clients/keyword-manager.js";
-import { createLocationManager } from "../modules/clients/location-manager.js";
 import { createGoogleAuthClient, READONLY_SHEETS_SCOPE } from "../modules/sheets/google-auth.js";
 import {
   buildRestoreBatchUpdateRequests,
@@ -207,11 +204,8 @@ test("Phase 9 regression: post-update verifier catches older historical tamperin
 test("Phase 9 regression: journal persistence failure blocks initiating a live write", async () => {
   const storageClient = createInMemoryStorage();
   const clientStorage = createClientStorage({ storageClient, idbFactory: null });
-  const locationManager = createLocationManager({ clientStorage });
-  const keywordManager = createKeywordManager({ clientStorage });
-  const clientManager = createClientManager({ clientStorage, locationManager, keywordManager });
 
-  await clientManager.createClient({
+  await clientStorage.saveClient({
     clientId: "cli_apex",
     clientName: "Apex Plumbing",
     websiteDomain: "apexservices.example.com",
@@ -259,7 +253,6 @@ test("Phase 9 regression: journal persistence failure blocks initiating a live w
     backupManager,
     updateJournal: failingJournal,
     clientStorage,
-    locationManager,
   });
 
   const tasks = [

@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { createClientStorage } from "../modules/clients/client-storage.js";
-import { createJobStorage, JOB_METADATA_KEYS } from "../modules/jobs/job-storage.js";
 import { createDatabase } from "../modules/storage/database.js";
 import {
   applyIdbMigrations,
@@ -124,22 +123,4 @@ test("database returns structured QuotaExceededError failure when storage quota 
   assert.equal(res.ok, false);
   assert.equal(res.quotaExceeded, true);
   assert.match(res.error, /quota/i);
-});
-
-test("clearActiveJob preserves JOB_HISTORY by default and removes only active job metadata", async () => {
-  const storageClient = createMockStorageClient();
-  const jobStorage = createJobStorage({ storageClient, idbFactory: null });
-  await storageClient.set({
-    [JOB_METADATA_KEYS.ACTIVE_JOB]: { jobId: "j_active", state: "Completed" },
-    [JOB_METADATA_KEYS.JOB_HISTORY]: [{ jobId: "j_old", completedAt: "2026-01-01T00:00:00Z" }],
-  });
-
-  const keepRes = await jobStorage.clearActiveJob({ preserveHistory: true });
-  assert.equal(keepRes.ok, true);
-  const afterKeep = await storageClient.get([
-    JOB_METADATA_KEYS.ACTIVE_JOB,
-    JOB_METADATA_KEYS.JOB_HISTORY,
-  ]);
-  assert.equal(afterKeep[JOB_METADATA_KEYS.ACTIVE_JOB], undefined);
-  assert.equal(afterKeep[JOB_METADATA_KEYS.JOB_HISTORY].length, 1);
 });

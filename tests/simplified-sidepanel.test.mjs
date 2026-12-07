@@ -7,6 +7,8 @@ import { fileURLToPath } from "node:url";
 import { handleRuntimeMessage } from "../background/service-worker.js";
 import { ASSISTED_STATES } from "../modules/jobs/sequential-assisted-runner.js";
 import { TASK_STATUSES } from "../modules/jobs/job-state.js";
+import { createClientStorage } from "../modules/clients/client-storage.js";
+import { createStorageClient } from "../modules/storage/storage.js";
 import { MESSAGE_TYPES } from "../utils/messages.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -64,9 +66,12 @@ function createSidePanelMockChrome({ htmlRef }) {
   };
 }
 
-test("Side Panel MV3 manifest & files exist without default_popup", () => {
+test("Side Panel MV3 manifest & files exist without default_popup or legacy permissions", () => {
   const manifest = JSON.parse(fs.readFileSync(path.join(ROOT, "manifest.json"), "utf8"));
   assert.ok(manifest.permissions.includes("sidePanel"));
+  assert.equal(manifest.permissions.includes("debugger"), false);
+  assert.equal(manifest.permissions.includes("alarms"), false);
+  assert.equal(manifest.permissions.includes("notifications"), false);
   assert.equal(manifest.side_panel?.default_path, "sidepanel/sidepanel.html");
   assert.equal(manifest.action?.default_popup, undefined);
   assert.equal(fs.existsSync(path.join(ROOT, "sidepanel/sidepanel.html")), true);
@@ -74,7 +79,7 @@ test("Side Panel MV3 manifest & files exist without default_popup", () => {
   assert.equal(fs.existsSync(path.join(ROOT, "sidepanel/sidepanel.js")), true);
 });
 
-test("Clientless direct session workflow: start without clientId/locationId, inspect via content script, pause/reopen/resume, and preserve legacy client data", async () => {
+test("Clientless direct session workflow: start without clientId/locationId, inspect via content script, pause/reopen/resume, and preserve existing storage data", async () => {
   const htmlRef = {
     current: `
       <div id="search">
@@ -85,17 +90,13 @@ test("Clientless direct session workflow: start without clientId/locationId, ins
   };
   const mockChrome = createSidePanelMockChrome({ htmlRef });
 
-  // Seed a legacy client + keyword to verify upgrade/direct mode preserves it
-  const legacyCli = await handleRuntimeMessage(
-    { type: MESSAGE_TYPES.CLIENT_CREATE, payload: { clientName: "Preserved Legacy Client", websiteDomain: "legacy.example.com" } },
-    null,
-    mockChrome
-  );
-  assert.equal(legacyCli.ok, true);
+  // Seed legacy client record directly in storage to verify non-destructive preservation
+  const storage = createStorageClient(mockChrome.storage.local);
+  const clientStorage = createClientStorage({ storageClient: storage });
+  await clientStorage.saveClient({ clientId: "cli_legacy", clientName: "Preserved Legacy Client", websiteDomain: "legacy.example.com" });
 
   const tab = await mockChrome.tabs.create({ url: "https://www.google.com/search?q=tsr+comsupply" });
 
-  // Start directly without clientId or locationId
   const startRes = await handleRuntimeMessage(
     {
       type: MESSAGE_TYPES.ASSISTED_START,
@@ -125,7 +126,6 @@ test("Clientless direct session workflow: start without clientId/locationId, ins
   assert.equal(startRes.session.isDirectMode, true);
   assert.equal(startRes.session.status, ASSISTED_STATES.AWAITING_USER_SEARCH);
 
-  // Inspect Keyword 1
   const insp = await handleRuntimeMessage({ type: MESSAGE_TYPES.ASSISTED_INSPECT_PAGE }, null, mockChrome);
   assert.equal(insp.ok, true, insp.error);
   assert.equal(insp.session.currentPosition, 1);
@@ -133,7 +133,6 @@ test("Clientless direct session workflow: start without clientId/locationId, ins
   assert.equal(insp.session.googleDisplayedLocation, "Denver, Colorado");
   assert.equal(insp.session.queue[0].status, TASK_STATUSES.RANKED);
 
-  // Pause -> reopen side panel (ASSISTED_GET_STATUS) -> Resume
   await handleRuntimeMessage({ type: MESSAGE_TYPES.ASSISTED_PAUSE }, null, mockChrome);
   const reopened = await handleRuntimeMessage({ type: MESSAGE_TYPES.ASSISTED_GET_STATUS }, null, mockChrome);
   assert.equal(reopened.ok, true);
@@ -144,15 +143,8 @@ test("Clientless direct session workflow: start without clientId/locationId, ins
   assert.equal(resumed.ok, true);
   assert.equal(resumed.session.status, ASSISTED_STATES.AWAITING_USER_SEARCH);
 
-  // Stop and confirm legacy client still intact
   const stopped = await handleRuntimeMessage({ type: MESSAGE_TYPES.ASSISTED_STOP }, null, mockChrome);
   assert.equal(stopped.ok, true);
-  const legacyWs = await handleRuntimeMessage(
-    { type: MESSAGE_TYPES.CLIENT_GET_WORKSPACE, payload: { clientId: legacyCli.client.clientId } },
-    null,
-    mockChrome
-  );
-  assert.equal(legacyWs.ok, true);
-  assert.equal(legacyWs.client.clientName, "Preserved Legacy Client");
+  const preserved = await clientStorage.getClient("cli_legacy");
+  assert.equal(preserved?.clientName, "Preserved Legacy Client");
 });
-

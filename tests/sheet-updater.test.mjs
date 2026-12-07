@@ -1,9 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { createClientManager } from "../modules/clients/client-manager.js";
 import { createClientStorage } from "../modules/clients/client-storage.js";
-import { createKeywordManager } from "../modules/clients/keyword-manager.js";
-import { createLocationManager } from "../modules/clients/location-manager.js";
 import { TASK_STATUSES } from "../modules/jobs/job-state.js";
 import { createGoogleAuthClient, READONLY_SHEETS_SCOPE } from "../modules/sheets/google-auth.js";
 import { createSheetBackupManager } from "../modules/sheets/sheet-backup-manager.js";
@@ -83,11 +80,8 @@ test("Phase 8 regression: snapshot detects protectedRanges, filters, conditional
 test("end-to-end sheetUpdater enforces dry-run/sandbox, backup, structure drift guard, atomic batchUpdate, and post-update verification", async () => {
   const storageClient = createInMemoryStorage();
   const clientStorage = createClientStorage({ storageClient, idbFactory: null });
-  const locationManager = createLocationManager({ clientStorage });
-  const keywordManager = createKeywordManager({ clientStorage });
-  const clientManager = createClientManager({ clientStorage, locationManager, keywordManager });
 
-  await clientManager.createClient({
+  await clientStorage.saveClient({
     clientId: "cli_apex",
     clientName: "Apex Plumbing",
     websiteDomain: "apexservices.example.com",
@@ -198,7 +192,6 @@ test("end-to-end sheetUpdater enforces dry-run/sandbox, backup, structure drift 
     backupManager,
     updateJournal,
     clientStorage,
-    locationManager,
   });
 
   const job = { jobId: "job_live_1", clientId: "cli_apex" };

@@ -917,7 +917,10 @@ export function createSequentialAssistedRunner({
       });
       session.googleDisplayedLocation = googleFooter.detectedLocation || "Unavailable on page";
       session.googleLocationSource = googleFooter.locationSource || "External (GS Location Changer)";
-      session.googleLocationStatus = googleFooter.status;
+      const effectiveGoogleStatus = session.isDirectMode
+        ? (googleFooter.detectedLocation ? "External (GS Location Changer)" : GOOGLE_LOCATION_STATUSES.UNAVAILABLE)
+        : googleFooter.status;
+      session.googleLocationStatus = effectiveGoogleStatus;
       session.lastVerifiedAt = new Date().toISOString();
 
       if (!session.isDirectMode && googleFooter.status === GOOGLE_LOCATION_STATUSES.MISMATCH) {
@@ -965,7 +968,7 @@ export function createSequentialAssistedRunner({
           googleDisplayedLocation: session.googleDisplayedLocation,
           googleLocationSource: session.googleLocationSource,
           googleLocationSourceType: googleFooter.locationSourceType || "unknown",
-          googleLocationStatus: googleFooter.status,
+          googleLocationStatus: effectiveGoogleStatus,
         };
 
         currentTask.status = isRanked ? TASK_STATUSES.RANKED : TASK_STATUSES.NOT_FOUND;
@@ -978,7 +981,7 @@ export function createSequentialAssistedRunner({
         currentTask.locationMode = "external_gs_location_changer";
         currentTask.locationEvidence = locationEvidence;
         currentTask.browserGpsStatus = "External (GS Location Changer)";
-        currentTask.googleLocationStatus = googleFooter.status;
+        currentTask.googleLocationStatus = effectiveGoogleStatus;
         currentTask.googleLocationSource = googleFooter.locationSource || "External (GS Location Changer)";
         currentTask.googleLocationSourceType = googleFooter.locationSourceType || "unknown";
         currentTask.googleDetectedLocation = session.googleDisplayedLocation;

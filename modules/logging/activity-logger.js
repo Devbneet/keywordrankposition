@@ -3,7 +3,6 @@
  * Never stores access tokens, secrets, passwords, or raw HTTP auth headers.
  */
 
-import { serializeRowsToCsv } from "../reports/csv-exporter.js";
 import { createDatabase, STORES } from "../storage/database.js";
 
 export const LOG_CATEGORIES = Object.freeze({
@@ -86,23 +85,9 @@ export function createActivityLogger({
     return limit > 0 ? rows.slice(0, limit) : rows;
   }
 
-  function exportLogsAsCsv(logs = []) {
-    const headers = ["Timestamp", "Category", "Level", "Client ID", "Message", "Details"];
-    const rows = logs.map((l) => [
-      l.timestamp,
-      l.category,
-      l.level,
-      l.clientId || "-",
-      l.message,
-      l.details ? JSON.stringify(l.details) : "",
-    ]);
-    return serializeRowsToCsv(headers, rows);
-  }
-
   return {
     logEvent,
     queryLogs,
-    exportLogsAsCsv,
   };
 }
 
