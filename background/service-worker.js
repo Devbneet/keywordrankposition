@@ -693,7 +693,7 @@ export async function handleRuntimeMessage(message, _sender, chromeApi = globalT
       const p = message.payload || {};
       const client = p.clientId ? await clientStorage.getClient(p.clientId) : null;
       return sheetReader.readAndAnalyzeSheet({
-        clientId: p.clientId,
+        clientId: p.clientId || "__direct_session__",
         locationId: p.locationId || null,
         sheetUrlOrId: p.sheetUrlOrId || client?.sheetConfig?.sheetUrl || client?.sheetConfig?.spreadsheetId || "",
         worksheetId: p.worksheetId ?? client?.sheetConfig?.worksheetId ?? "",
@@ -1161,8 +1161,21 @@ export async function reconcileSchedulerOnStartup(chromeApi = globalThis.chrome)
 }
 
 if (typeof chrome !== "undefined" && chrome.runtime) {
+  if (chrome.sidePanel?.setPanelBehavior) {
+    chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true }).catch(() => {});
+  }
+  if (chrome.action?.onClicked && chrome.sidePanel?.open) {
+    chrome.action.onClicked.addListener((tab) => {
+      if (tab?.windowId !== undefined) {
+        chrome.sidePanel.open({ windowId: tab.windowId }).catch(() => {});
+      }
+    });
+  }
   chrome.runtime.onInstalled.addListener(async (details) => {
     try {
+      if (chrome.sidePanel?.setPanelBehavior) {
+        await chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true }).catch(() => {});
+      }
       const storage = createStorageClient(chrome.storage.local);
       await storage.set({
         [STORAGE_KEYS.EXTENSION_META]: {

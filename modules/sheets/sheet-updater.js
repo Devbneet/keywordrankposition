@@ -20,13 +20,23 @@ export function createSheetUpdater({
   clientStorage,
   locationManager,
 } = {}) {
-  async function loadClientContext(clientId) {
-    const client = await clientStorage.getClient(clientId);
+  async function loadClientContext(clientId, directSheetConfig = null) {
+    let client = clientId && clientId !== "__direct_session__" ? await clientStorage.getClient(clientId) : null;
+    if (!client && directSheetConfig) {
+      client = {
+        clientId: clientId || "__direct_session__",
+        clientName: "Direct Session",
+        sheetConfig: directSheetConfig,
+      };
+    }
     if (!client) return { ok: false, error: `Client '${clientId}' not found.` };
     const allClients = await clientStorage.listClients();
     const locationsByClient = {};
     for (const c of allClients) {
       locationsByClient[c.clientId] = await locationManager.listLocations(c.clientId);
+    }
+    if (!locationsByClient[client.clientId]) {
+      locationsByClient[client.clientId] = [];
     }
     return { ok: true, client, allClients, locationsByClient };
   }
@@ -84,8 +94,9 @@ export function createSheetUpdater({
     reportingDate = new Date(),
     explicitHeaderLabel = "",
     backupId = null,
+    directSheetConfig = null,
   } = {}) {
-    const ctx = await loadClientContext(clientId);
+    const ctx = await loadClientContext(clientId, directSheetConfig);
     if (!ctx.ok) return { ...ctx, operationStatus: OPERATION_STATES.UPDATE_FAILED };
 
     const clientLocs = ctx.locationsByClient[clientId] || [];
@@ -169,6 +180,7 @@ export function createSheetUpdater({
     mode = "dry-run",
     dryRun = true,
     productionApproved = false,
+    directSheetConfig = null,
   } = {}) {
     const authStatus = await authClient.getStatus();
     if (!authStatus.writeAccessEnabled && mode !== "dry-run") {
@@ -188,7 +200,7 @@ export function createSheetUpdater({
       };
     }
 
-    const ctx = await loadClientContext(clientId);
+    const ctx = await loadClientContext(clientId, directSheetConfig);
     if (!ctx.ok) return { ...ctx, operationStatus: OPERATION_STATES.UPDATE_FAILED };
     const clientLocs = ctx.locationsByClient[clientId] || [];
     const locResolved = resolveExplicitLocation(clientLocs, locationId, clientId);

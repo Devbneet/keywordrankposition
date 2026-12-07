@@ -1,0 +1,211 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Digital Minds Rank Checker</title>
+    <link rel="stylesheet" href="sidepanel.css" />
+  </head>
+  <body>
+    <main class="sp-shell">
+      <header class="sp-header">
+        <div class="sp-brand">
+          <span class="sp-logo" aria-hidden="true">DM</span>
+          <div>
+            <h1>Digital Minds</h1>
+            <p class="sp-subtitle">Rank Checker</p>
+          </div>
+        </div>
+        <span id="sp-auth-badge" class="sp-pill sp-pill-neutral">Not connected</span>
+      </header>
+
+      <!-- Google Account -->
+      <section class="sp-section">
+        <div class="sp-row-between">
+          <span class="sp-label">Google Account</span>
+          <div class="sp-actions-inline">
+            <button id="btn-sp-connect" class="sp-btn sp-btn-outline sp-btn-sm" type="button">Connect Google Account</button>
+            <button id="btn-sp-disconnect" class="sp-btn sp-btn-ghost sp-btn-sm hidden" type="button">Disconnect</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- Google Sheet -->
+      <section class="sp-section">
+        <label class="sp-label" for="sp-sheet-url">Google Sheet URL</label>
+        <div class="sp-input-row">
+          <input id="sp-sheet-url" type="url" placeholder="Paste Google Sheet URL..." />
+          <button id="btn-sp-load-sheet" class="sp-btn sp-btn-outline" type="button">Load Sheet</button>
+        </div>
+
+        <label class="sp-label" for="sp-worksheet-select" style="margin-top: 10px;">Worksheet</label>
+        <select id="sp-worksheet-select">
+          <option value="">Load a spreadsheet first...</option>
+        </select>
+
+        <div class="sp-meta-line">
+          <span id="sp-kw-status" class="sp-muted">No keywords loaded</span>
+          <span id="sp-depth-badge" class="sp-muted">Depth: Top 50</span>
+        </div>
+
+        <details id="sp-col-settings" class="sp-details">
+          <summary>Column, Keyword &amp; Sheet Update Settings</summary>
+          <div class="sp-details-body">
+            <div class="sp-grid-3">
+              <div>
+                <label class="sp-mini-label" for="sp-col-kw">Keyword Col</label>
+                <input id="sp-col-kw" type="text" value="C" maxlength="3" />
+              </div>
+              <div>
+                <label class="sp-mini-label" for="sp-col-serp">SERP URL Col</label>
+                <input id="sp-col-serp" type="text" value="G" maxlength="3" />
+              </div>
+              <div>
+                <label class="sp-mini-label" for="sp-col-date">Date Col</label>
+                <input id="sp-col-date" type="text" value="H" maxlength="3" />
+              </div>
+            </div>
+            <div class="sp-grid-2" style="margin-top: 8px;">
+              <div>
+                <label class="sp-mini-label" for="sp-subset-select">Keywords to Check</label>
+                <select id="sp-subset-select">
+                  <option value="all" selected>All keywords</option>
+                  <option value="first3">First 3 (Test)</option>
+                  <option value="first5">First 5 (Test)</option>
+                  <option value="custom">Custom selection</option>
+                </select>
+              </div>
+              <div>
+                <label class="sp-mini-label" for="sp-sheet-mode">Sheet Update Mode</label>
+                <select id="sp-sheet-mode">
+                  <option value="dry-run" selected>Dry-Run Preview Only</option>
+                  <option value="sandbox">Sandbox Sheet Write</option>
+                </select>
+              </div>
+            </div>
+            <div id="sp-custom-kw-wrap" class="hidden" style="margin-top: 8px;">
+              <label class="sp-mini-label" for="sp-custom-kw">Custom Keywords (one per line)</label>
+              <textarea id="sp-custom-kw" rows="3" placeholder="Enter keywords (one per line)..."></textarea>
+            </div>
+            <div class="sp-row-between" style="margin-top: 8px;">
+              <label class="sp-check">
+                <input id="sp-auto-sheet" type="checkbox" checked />
+                Prepare Google Sheet update
+              </label>
+              <button id="btn-sp-enable-write" class="sp-btn sp-btn-ghost sp-btn-sm" type="button">Enable Write Access</button>
+            </div>
+            <div class="sp-input-row" style="margin-top: 6px;">
+              <input id="sp-sandbox-id" type="text" placeholder="Sandbox Sheet ID (for test writes)" />
+              <button id="btn-sp-register-sandbox" class="sp-btn sp-btn-outline sp-btn-sm" type="button">Authorize</button>
+            </div>
+          </div>
+        </details>
+      </section>
+
+      <!-- Target Website & Depth -->
+      <section class="sp-section">
+        <div class="sp-grid-2-wide">
+          <div>
+            <label class="sp-label" for="sp-domain">Target Website</label>
+            <input id="sp-domain" type="text" placeholder="e.g. tsrcomsupply.com" />
+          </div>
+          <div>
+            <label class="sp-label" for="sp-depth">Search Depth</label>
+            <select id="sp-depth">
+              <option value="10">Top 10</option>
+              <option value="20">Top 20</option>
+              <option value="50" selected>Top 50</option>
+            </select>
+          </div>
+        </div>
+        <div class="sp-location-note">
+          <span>Set your location using <strong>GS Location Changer</strong> before starting.</span>
+          <span id="sp-google-loc" class="sp-muted"></span>
+        </div>
+      </section>
+
+      <!-- Search Tab Selector -->
+      <section class="sp-section">
+        <label class="sp-label" for="sp-tab-select">Google Search Tab</label>
+        <div class="sp-input-row">
+          <select id="sp-tab-select">
+            <option value="">Select open Google Search tab...</option>
+          </select>
+          <button id="btn-sp-refresh-tabs" class="sp-btn sp-btn-outline sp-btn-sm" type="button" title="Refresh open Google Search tabs">Refresh</button>
+          <button id="btn-sp-attach-tab" class="sp-btn sp-btn-outline sp-btn-sm" type="button">Use Tab</button>
+        </div>
+      </section>
+
+      <!-- Feedback Banner -->
+      <div id="sp-banner" class="sp-banner hidden" role="alert"></div>
+
+      <!-- Main Controls -->
+      <section class="sp-section">
+        <button id="btn-sp-start" class="sp-btn sp-btn-green sp-btn-block" type="button">&#9654; Start Ranking Check</button>
+
+        <div class="sp-btn-grid-3" style="margin-top: 8px;">
+          <button id="btn-sp-inspect" class="sp-btn sp-btn-navy" type="button" disabled>Inspect Page</button>
+          <button id="btn-sp-next" class="sp-btn sp-btn-outline" type="button" disabled>Next Keyword</button>
+          <button id="btn-sp-skip" class="sp-btn sp-btn-outline" type="button" disabled>Skip</button>
+        </div>
+
+        <div class="sp-btn-grid-3" style="margin-top: 8px;">
+          <button id="btn-sp-pause" class="sp-btn sp-btn-outline" type="button" disabled>&#10074;&#10074; Pause</button>
+          <button id="btn-sp-resume" class="sp-btn sp-btn-outline" type="button" disabled>Resume</button>
+          <button id="btn-sp-stop" class="sp-btn sp-btn-outline" type="button" disabled>&#9632; Stop</button>
+        </div>
+      </section>
+
+      <!-- Progress -->
+      <section class="sp-section sp-progress-box">
+        <div class="sp-row-between">
+          <strong id="sp-progress-counts">0 / 0 keywords</strong>
+          <span id="sp-progress-pct" class="sp-muted">0%</span>
+        </div>
+        <div class="sp-progress-track">
+          <div id="sp-progress-fill" class="sp-progress-fill" style="width: 0%;"></div>
+        </div>
+
+        <div class="sp-kv-grid">
+          <div class="sp-kv">
+            <span class="sp-kv-label">Current keyword</span>
+            <span id="sp-cur-kw" class="sp-kv-val">-</span>
+          </div>
+          <div class="sp-kv">
+            <span class="sp-kv-label">Ranking</span>
+            <span id="sp-cur-rank" class="sp-kv-val">-</span>
+          </div>
+          <div class="sp-kv sp-kv-full">
+            <span class="sp-kv-label">Ranking URL</span>
+            <span id="sp-cur-url" class="sp-kv-val sp-truncate">-</span>
+          </div>
+          <div class="sp-kv sp-kv-full">
+            <span class="sp-kv-label">Google Sheet</span>
+            <span id="sp-sheet-status" class="sp-kv-val">-</span>
+          </div>
+        </div>
+
+        <button id="btn-sp-approve-sheet" class="sp-btn sp-btn-navy sp-btn-block hidden" type="button" style="margin-top: 8px;">Approve &amp; Update Sandbox Sheet</button>
+
+        <details class="sp-details" style="margin-top: 10px;">
+          <summary>Recent Results (<span id="sp-recent-count">0</span>)</summary>
+          <div class="sp-table-wrap">
+            <table class="sp-table">
+              <thead>
+                <tr>
+                  <th>Keyword</th>
+                  <th>Pos</th>
+                  <th>URL</th>
+                  <th>Sheet</th>
+                </tr>
+              </thead>
+              <tbody id="sp-recent-tbody"></tbody>
+            </table>
+          </div>
+        </details>
+      </section>
+    </main>
+    <script type="module" src="sidepanel.js"></script>
+  </body>
+</html>
+

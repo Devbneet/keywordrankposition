@@ -71,15 +71,16 @@ test("manifest.json is valid Manifest V3 with minimum Phase 8 read-only permissi
 
   assert.equal(manifest.manifest_version, 3);
   assert.equal(manifest.name, "Digital Minds Rank Tracker");
-  assert.deepEqual(manifest.permissions, ["storage", "tabs", "debugger", "identity", "alarms", "notifications"]);
+  assert.deepEqual(manifest.permissions, ["storage", "tabs", "debugger", "identity", "alarms", "notifications", "sidePanel"]);
   assert.deepEqual(manifest.host_permissions, ["https://sheets.googleapis.com/*"]);
   assert.equal(manifest.background.service_worker, "background/service-worker.js");
   assert.equal(manifest.background.type, "module");
-  assert.equal(manifest.action.default_popup, "popup/popup.html");
+  assert.equal(manifest.side_panel?.default_path, "sidepanel/sidepanel.html");
+  assert.equal(manifest.action.default_popup, undefined);
 
   for (const relPath of [
     manifest.background.service_worker,
-    manifest.action.default_popup,
+    manifest.side_panel.default_path,
     ...Object.values(manifest.icons),
   ]) {
     assert.ok(fs.existsSync(path.join(ROOT, relPath)), `Missing file referenced in manifest: ${relPath}`);

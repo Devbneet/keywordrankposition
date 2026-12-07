@@ -418,8 +418,10 @@ export function createSequentialAssistedRunner({
   }
 
   async function startSession({
-    clientId,
-    locationId,
+    clientId = null,
+    locationId = null,
+    targetDomain = null,
+    directSheetConfig = null,
     tabId = null,
     keywords = [],
     searchDepth = 50,
@@ -441,24 +443,33 @@ export function createSequentialAssistedRunner({
         return { ok: false, error: "An assisted sequential ranking session is already active. Pause or stop it first." };
       }
 
-      const client = clientId && clientStorage ? await clientStorage.getClient(clientId) : null;
-      if (!client) {
-        return { ok: false, error: "Valid clientId is required to start sequential assisted workflow." };
-      }
-      const clientLocs = clientStorage ? await clientStorage.listLocationsByClient(clientId) : [];
-      const location = locationId
-        ? clientLocs.find((l) => l.locationId === locationId) || null
-        : clientLocs.length === 1
-          ? clientLocs[0]
-          : null;
-      if (!location) {
-        return { ok: false, error: "Explicit target location is required for sequential assisted workflow." };
+      const isDirectMode = !clientId || clientId === "__direct_session__";
+      let client = null;
+      let location = null;
+
+      if (!isDirectMode) {
+        client = clientStorage ? await clientStorage.getClient(clientId) : null;
+        if (!client) {
+          return { ok: false, error: "Valid clientId is required to start sequential assisted workflow." };
+        }
+        const clientLocs = clientStorage ? await clientStorage.listLocationsByClient(clientId) : [];
+        location = locationId
+          ? clientLocs.find((l) => l.locationId === locationId) || null
+          : clientLocs.length === 1
+            ? clientLocs[0]
+            : null;
+        if (!location) {
+          return { ok: false, error: "Explicit target location is required for sequential assisted workflow." };
+        }
       }
 
-      const cleanDomain = normalizeDomain(client.websiteDomain);
+      const rawDomain = isDirectMode ? targetDomain : client.websiteDomain;
+      const cleanDomain = normalizeDomain(rawDomain);
       if (!cleanDomain) {
-        return { ok: false, error: "Client has an invalid website domain." };
+        return { ok: false, error: "Please enter a valid target website domain (e.g. tsrcomsupply.com)." };
       }
+
+      const activeSheetConfig = isDirectMode ? (directSheetConfig || {}) : (client?.sheetConfig || {});
 
       const queue = (Array.isArray(keywords) ? keywords : [])
         .map((k, idx) => {
@@ -471,8 +482,8 @@ export function createSequentialAssistedRunner({
             keywordGroup: k?.keywordGroup || "Default",
             rowNumber: k?.rowNumber ?? k?.rowPosition ?? null,
             rowPosition: k?.rowPosition ?? k?.rowNumber ?? null,
-            spreadsheetId: k?.spreadsheetId || client.sheetConfig?.spreadsheetId || null,
-            worksheetId: k?.worksheetId ?? client.sheetConfig?.worksheetId ?? null,
+            spreadsheetId: k?.spreadsheetId || activeSheetConfig?.spreadsheetId || null,
+            worksheetId: k?.worksheetId ?? activeSheetConfig?.worksheetId ?? null,
             status: TASK_STATUSES.PENDING,
             position: null,
             rankingUrl: null,
@@ -503,33 +514,45 @@ export function createSequentialAssistedRunner({
       if (searchLock) searchLock.owner = "assisted";
 
       const depth = Math.min(50, Math.max(10, Number(searchDepth) || 50));
-      const sessionId = `assist_${clientId}_${Date.now()}`;
+      const resolvedClientId = isDirectMode ? "__direct_session__" : client.clientId;
+      const sessionId = `assist_${resolvedClientId}_${Date.now()}`;
       const resolvedReportingDate = reportingDate || new Date().toISOString().slice(0, 10);
-      const targetState = location.stateRegion || location.targetState || location.state || "";
-      const expectedLocation = [location.locationName || location.targetCity, targetState, location.country]
-        .filter(Boolean)
-        .join(", ");
+      const targetState = location ? (location.stateRegion || location.targetState || location.state || "") : "";
+      const expectedLocation = location
+        ? [location.locationName || location.targetCity, targetState, location.country].filter(Boolean).join(", ")
+        : "Managed by GS Location Changer";
 
       const session = {
         sessionId,
-        clientId: client.clientId,
-        clientName: client.clientName,
+        clientId: resolvedClientId,
+        clientName: isDirectMode ? "Direct Session" : client.clientName,
+        isDirectMode,
+        directSheetConfig: isDirectMode ? activeSheetConfig : null,
         targetDomain: cleanDomain,
-        locationId: location.locationId,
-        locationName: location.locationName,
+        locationId: location ? location.locationId : null,
+        locationName: location ? location.locationName : "GS Location Changer",
         expectedLocation,
         locationMode: "external_gs_location_changer",
-        locationConfig: {
-          locationName: location.locationName,
-          targetCity: location.targetCity || location.locationName,
-          targetState,
-          country: location.country || "",
-          language: location.language || "",
-          googleDomain: location.googleDomain || "google.com",
-          latitude: Number(location.latitude),
-          longitude: Number(location.longitude),
-          accuracy: Number(location.accuracy) || 20,
-        },
+        locationConfig: location
+          ? {
+              locationName: location.locationName,
+              targetCity: location.targetCity || location.locationName,
+              targetState,
+              country: location.country || "",
+              language: location.language || "",
+              googleDomain: location.googleDomain || "google.com",
+              latitude: Number(location.latitude),
+              longitude: Number(location.longitude),
+              accuracy: Number(location.accuracy) || 20,
+            }
+          : {
+              locationName: "GS Location Changer",
+              targetCity: "",
+              targetState: "",
+              country: "",
+              language: "en-US",
+              googleDomain: "google.com",
+            },
         tabId: selectedTab ? selectedTab.id : null,
         tabUrl: selectedTab ? selectedTab.url : null,
         lastVerifiedAt: null,
@@ -595,6 +618,7 @@ export function createSequentialAssistedRunner({
       tasks: [completedTask],
       reportingDate: session.reportingDate,
       explicitHeaderLabel: session.reusedDateColumnLabel || "",
+      directSheetConfig: session.directSheetConfig || null,
     });
     if (!prevRes?.ok) {
       return { status: `Preview failed: ${prevRes?.error || "Unknown error"}` };
@@ -708,6 +732,7 @@ export function createSequentialAssistedRunner({
             explicitHeaderLabel: session.reusedDateColumnLabel || "",
             mode,
             dryRun: false,
+            directSheetConfig: session.directSheetConfig || null,
           }),
           25000,
           "Spreadsheet batch update"
@@ -895,7 +920,7 @@ export function createSequentialAssistedRunner({
       session.googleLocationStatus = googleFooter.status;
       session.lastVerifiedAt = new Date().toISOString();
 
-      if (googleFooter.status === GOOGLE_LOCATION_STATUSES.MISMATCH) {
+      if (!session.isDirectMode && googleFooter.status === GOOGLE_LOCATION_STATUSES.MISMATCH) {
         session.status = ASSISTED_STATES.PAUSED;
         session.restrictionStatus = RESTRICTION_STATES.VERIFICATION_REQUIRED;
         session.lastError = `[Stage: google_location] ${googleFooter.error || `Displayed Google location '${googleFooter.detectedLocation}' conflicts with expected '${session.expectedLocation}'. Update GS Location Changer and refresh the tab.`}`;

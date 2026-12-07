@@ -10,8 +10,12 @@
     "debugger",
     "identity",
     "alarms",
-    "notifications"
+    "notifications",
+    "sidePanel"
   ],
+  "side_panel": {
+    "default_path": "sidepanel/sidepanel.html"
+  },
   "host_permissions": [
     "https://sheets.googleapis.com/*"
   ],
@@ -42,8 +46,7 @@
     }
   ],
   "action": {
-    "default_popup": "popup/popup.html",
-    "default_title": "Digital Minds Rank Tracker",
+    "default_title": "Digital Minds Rank Checker",
     "default_icon": {
       "16": "icons/icon16.png",
       "32": "icons/icon32.png",
