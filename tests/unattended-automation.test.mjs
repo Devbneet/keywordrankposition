@@ -1,0 +1,443 @@
+import assert from "node:assert/strict";
+import http from "node:http";
+import test from "node:test";
+
+import { createClientStorage } from "../modules/clients/client-storage.js";
+import { createHistoryStorage } from "../modules/history/history-storage.js";
+import { TASK_STATUSES } from "../modules/jobs/job-state.js";
+import {
+  ASSISTED_STATES,
+  createSequentialAssistedRunner,
+  validateSearchProviderAuthorization,
+} from "../modules/jobs/sequential-assisted-runner.js";
+import { createGoogleAuthClient, READONLY_SHEETS_SCOPE } from "../modules/sheets/google-auth.js";
+import { createSheetBackupManager } from "../modules/sheets/sheet-backup-manager.js";
+import { createSheetReader } from "../modules/sheets/sheet-reader.js";
+import { createSheetUpdater } from "../modules/sheets/sheet-updater.js";
+import { createSheetsApiClient } from "../modules/sheets/sheets-api-client.js";
+import { createSheetsWriteClient } from "../modules/sheets/sheets-write-client.js";
+import { createUpdateJournal } from "../modules/sheets/update-journal.js";
+import { createStorageClient } from "../modules/storage/storage.js";
+
+function buildMockSerpHtml({
+  keyword,
+  count = 8,
+  startOffset = 0,
+  targetAtIndex = null,
+  nextUrl = null,
+  footer = "Denver, Colorado - From your device",
+  endMarker = false,
+  captcha = false,
+}) {
+  if (captcha) {
+    return `<html><body><form id="captcha-form" action="/sorry/index"><div class="g-recaptcha"></div></form><div>Our systems have detected unusual traffic from your computer network.</div></body></html>`;
+  }
+  const cards = [];
+  for (let i = 0; i < count; i++) {
+    const idx = startOffset + i + 1;
+    const isTarget = targetAtIndex === i;
+    const href = isTarget
+      ? `https://tsrcomsupply.com/products/${encodeURIComponent(keyword.replace(/\s+/g, "-"))}`
+      : `https://competitor-${idx}.example.org/p/${idx}`;
+    const title = isTarget ? `TSR ComSupply — ${keyword}` : `Competitor ${idx}`;
+    cards.push(`<div class="MjjYud"><div class="yuRUbf"><a href="${href}"><h3>${title}</h3></a></div></div>`);
+  }
+  const nextLink = nextUrl ? `<a id="pnnext" href="${nextUrl}">Next</a>` : "";
+  const endHtml = endMarker
+    ? `<p>In order to show you the most relevant results, we have omitted some entries very similar to the results already displayed.</p>`
+    : "";
+  return `<html><body><div id="search">${cards.join("")}</div>${nextLink}${endHtml}<div id="Wprf1b">${footer}</div></body></html>`;
+}
+
+function createLocalServerChrome({ baseUrl }) {
+  const store = new Map();
+  const tabs = new Map();
+  let nextId = 800;
+
+  return {
+    _store: store,
+    storage: {
+      local: {
+        async get(keys) {
+          if (typeof keys === "string") return store.has(keys) ? { [keys]: structuredClone(store.get(keys)) } : {};
+          const out = {};
+          for (const k of Array.isArray(keys) ? keys : Object.keys(keys || {})) {
+            if (store.has(k)) out[k] = structuredClone(store.get(k));
+          }
+          return out;
+        },
+        async set(obj) {
+          for (const [k, v] of Object.entries(obj)) store.set(k, structuredClone(v));
+        },
+        async remove(keys) {
+          for (const k of Array.isArray(keys) ? keys : [keys]) store.delete(k);
+        },
+      },
+    },
+    tabs: {
+      async get(tabId) {
+        if (!tabs.has(tabId)) throw new Error(`Missing tab ${tabId}`);
+        return { ...tabs.get(tabId) };
+      },
+      async query() {
+        return [...tabs.values()].map((t) => ({ ...t }));
+      },
+      async create(opts) {
+        const t = { id: ++nextId, title: opts.url, status: "complete", active: true, ...opts };
+        tabs.set(t.id, t);
+        return { ...t };
+      },
+      async update(tabId, patch) {
+        const updated = { ...tabs.get(tabId), ...patch };
+        tabs.set(tabId, updated);
+        return { ...updated };
+      },
+      async sendMessage(tabId, msg) {
+        if (msg?.type !== "DM_READ_SERP_PAGE") return null;
+        const tab = tabs.get(tabId);
+        const resp = await fetch(tab.url);
+        const html = await resp.text();
+        return { ok: true, html, pageUrl: resp.url || tab.url, title: tab.title || "" };
+      },
+    },
+  };
+}
+
+test("Search-provider authorization rejects local booleans/checkboxes and reports unattended Google search unavailable", async () => {
+  assert.equal(validateSearchProviderAuthorization(null).authorized, false);
+  assert.equal(validateSearchProviderAuthorization(true).authorized, false);
+  assert.equal(validateSearchProviderAuthorization({ userConfirmed: true, verifiedByProvider: false }).authorized, false);
+  assert.equal(
+    validateSearchProviderAuthorization({
+      provider: "google_authorized_search",
+      credentialType: "user_checkbox",
+      verifiedByProvider: true,
+      grantToken: "short",
+    }).authorized,
+    false
+  );
+  assert.equal(
+    validateSearchProviderAuthorization({
+      provider: "local_mock_search_provider",
+      credentialType: "local_test_harness",
+      verifiedByProvider: true,
+      searchBaseUrl: "https://www.google.com",
+    }).authorized,
+    false
+  );
+
+  const chromeApi = createLocalServerChrome({ baseUrl: "https://www.google.com" });
+  const storageClient = createStorageClient(chromeApi.storage.local);
+  const runner = createSequentialAssistedRunner({ chromeApi, storageClient });
+
+  const startRes = await runner.startSession({
+    targetDomain: "tsrcomsupply.com",
+    intendedLocation: "Denver, Colorado",
+    unattended: true,
+    searchProviderAuth: { localCheckbox: true, verifiedByProvider: false },
+    keywords: [{ keyword: "tsr comsupply", rowPosition: 5 }],
+  });
+  assert.equal(startRes.ok, true);
+  assert.equal(startRes.session.unattendedAuthorized, false);
+  assert.match(startRes.session.authorizationNotice, /Unattended Google searching is unavailable/i);
+
+  const loopRes = await runner.runUnattendedLoop();
+  assert.equal(loopRes.ok, false);
+  assert.equal(loopRes.authorizationUnavailable, true);
+  assert.match(loopRes.error, /Unattended Google searching is unavailable/i);
+});
+
+test("Complete 10-step unattended sequential loop executes end-to-end against local mock HTTP search server & sandbox sheet", async () => {
+  let serverPort = 0;
+  let triggerCaptchaForKw = null;
+  let triggerLocationMismatchForKw = null;
+
+  const server = http.createServer((req, res) => {
+    const reqUrl = new URL(req.url, `http://127.0.0.1:${serverPort}`);
+    const q = reqUrl.searchParams.get("q") || "";
+    const start = Number(reqUrl.searchParams.get("start") || 0);
+
+    if (triggerCaptchaForKw && q === triggerCaptchaForKw) {
+      res.writeHead(200, { "Content-Type": "text/html" });
+      res.end(buildMockSerpHtml({ keyword: q, captcha: true }));
+      return;
+    }
+
+    const footer =
+      triggerLocationMismatchForKw && q === triggerLocationMismatchForKw
+        ? "India - From your IP address"
+        : "Denver, Colorado - From your device";
+
+    let html = "";
+    if (q === "tsr comsupply") {
+      html = buildMockSerpHtml({ keyword: q, count: 8, startOffset: 0, targetAtIndex: 1, footer });
+    } else if (q === "telecom distributor" && start === 0) {
+      html = buildMockSerpHtml({
+        keyword: q,
+        count: 7,
+        startOffset: 0,
+        targetAtIndex: null,
+        nextUrl: `http://127.0.0.1:${serverPort}/search?q=${encodeURIComponent(q)}&start=10`,
+        footer,
+      });
+    } else if (q === "telecom distributor" && start === 10) {
+      html = buildMockSerpHtml({ keyword: q, count: 8, startOffset: 10, targetAtIndex: 2, footer });
+    } else if (q === "telecom equipment suppliers") {
+      html = buildMockSerpHtml({
+        keyword: q,
+        count: 10,
+        startOffset: 0,
+        targetAtIndex: null,
+        endMarker: true,
+        footer,
+      });
+    }
+    res.writeHead(200, { "Content-Type": "text/html" });
+    res.end(html);
+  });
+
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  serverPort = server.address().port;
+  const baseUrl = `http://127.0.0.1:${serverPort}`;
+
+  try {
+    const chromeApi = createLocalServerChrome({ baseUrl });
+    const storageClient = createStorageClient(chromeApi.storage.local);
+    const clientStorage = createClientStorage({ storageClient });
+    const historyStorage = createHistoryStorage({ storageClient });
+    const authClient = createGoogleAuthClient({
+      identityApi: {
+        getAuthToken: (_o, cb) => cb("tok_rw"),
+        removeCachedAuthToken: (_o, cb) => cb(),
+      },
+      runtimeApi: {
+        getManifest: () => ({
+          oauth2: { client_id: "1234567890-abc.apps.googleusercontent.com", scopes: [READONLY_SHEETS_SCOPE] },
+        }),
+      },
+      storageClient,
+    });
+    await authClient.connect();
+    await authClient.enableWriteAccess({ userConfirmed: true });
+
+    const sandboxSheetId = "1SandboxAutomatedSheet123";
+    const cell = (val, bold = false) =>
+      val
+        ? {
+            formattedValue: val,
+            userEnteredValue: { stringValue: val },
+            effectiveValue: { stringValue: val },
+            effectiveFormat: { textFormat: { bold } },
+          }
+        : { effectiveFormat: { textFormat: { bold: false } } };
+    const sheetMeta = {
+      spreadsheetId: sandboxSheetId,
+      properties: { title: "Sandbox Sheet", timeZone: "America/Denver" },
+      sheets: [
+        {
+          properties: { sheetId: 0, title: "Sheet1", gridProperties: { rowCount: 30, columnCount: 10 } },
+          data: [
+            {
+              columnMetadata: Array.from({ length: 10 }, () => ({ pixelSize: 120 })),
+              rowData: [
+                { values: [cell(""), cell(""), cell("Keyword", true), cell(""), cell(""), cell(""), cell("SERP URL", true), cell("07 Dec", true), cell("01 Dec", true)] },
+                { values: [cell(""), cell(""), cell(""), cell(""), cell(""), cell(""), cell(""), cell(""), cell("")] },
+                { values: [cell(""), cell(""), cell(""), cell(""), cell(""), cell(""), cell(""), cell(""), cell("")] },
+                { values: [cell(""), cell(""), cell(""), cell(""), cell(""), cell(""), cell(""), cell(""), cell("")] },
+                { values: [cell(""), cell(""), cell("tsr comsupply"), cell(""), cell(""), cell(""), cell(""), cell(""), cell("4")] },
+                { values: [cell(""), cell(""), cell("telecom distributor"), cell(""), cell(""), cell(""), cell(""), cell(""), cell("12")] },
+                { values: [cell(""), cell(""), cell("telecom equipment suppliers"), cell(""), cell(""), cell(""), cell(""), cell(""), cell("NA")] },
+              ],
+            },
+          ],
+        },
+      ],
+    };
+    const sheetValues = [
+      ["", "", "Keyword", "", "", "", "SERP URL", "07 Dec", "01 Dec"],
+      ["", "", "", "", "", "", "", "", ""],
+      ["", "", "", "", "", "", "", "", ""],
+      ["", "", "", "", "", "", "", "", ""],
+      ["", "", "tsr comsupply", "", "", "", "", "", "4"],
+      ["", "", "telecom distributor", "", "", "", "", "", "12"],
+      ["", "", "telecom equipment suppliers", "", "", "", "", "", "NA"],
+    ];
+
+    const writeCalls = [];
+    const fetchImpl = async (url, init) => {
+      const u = String(url);
+      if (init?.method === "POST") {
+        const body = JSON.parse(init.body || "{}");
+        writeCalls.push({ url: u, body });
+        for (const req of body.requests || []) {
+          if (req.insertDimension?.range?.dimension === "COLUMNS") {
+            const idx = req.insertDimension.range.startIndex;
+            for (const row of sheetValues) row.splice(idx, 0, "");
+            for (const r of sheetMeta.sheets[0].data[0].rowData) r.values.splice(idx, 0, cell(""));
+          } else if (req.copyPaste?.source && req.copyPaste?.destination) {
+            const srcCol = req.copyPaste.source.startColumnIndex;
+            const dstCol = req.copyPaste.destination.startColumnIndex;
+            for (const r of sheetMeta.sheets[0].data[0].rowData) {
+              if (r.values[srcCol]?.effectiveFormat) {
+                r.values[dstCol] = { ...(r.values[dstCol] || {}), effectiveFormat: structuredClone(r.values[srcCol].effectiveFormat) };
+              }
+            }
+          } else if (req.updateCells?.start && req.updateCells?.rows) {
+            const rIdx = req.updateCells.start.rowIndex;
+            const cIdx = req.updateCells.start.columnIndex;
+            for (let dr = 0; dr < req.updateCells.rows.length; dr++) {
+              const vals = req.updateCells.rows[dr]?.values || [];
+              for (let dc = 0; dc < vals.length; dc++) {
+                const uv = vals[dc]?.userEnteredValue;
+                const display =
+                  uv?.numberValue !== undefined
+                    ? String(uv.numberValue)
+                    : uv?.stringValue !== undefined
+                      ? uv.stringValue
+                      : "";
+                sheetValues[rIdx + dr][cIdx + dc] = display;
+                const prevCell = sheetMeta.sheets[0].data[0].rowData[rIdx + dr].values[cIdx + dc];
+                sheetMeta.sheets[0].data[0].rowData[rIdx + dr].values[cIdx + dc] = {
+                  ...cell(display),
+                  ...(prevCell?.effectiveFormat ? { effectiveFormat: prevCell.effectiveFormat } : {}),
+                };
+              }
+            }
+          }
+        }
+        return { ok: true, status: 200, async json() { return { replies: [{}] }; }, async text() { return "{}"; } };
+      }
+      const payload = u.includes("values:batchGet")
+        ? { valueRanges: [{ values: sheetValues }] }
+        : u.includes("/values/")
+          ? { values: sheetValues }
+          : sheetMeta;
+      return { ok: true, status: 200, async json() { return payload; }, async text() { return JSON.stringify(payload); } };
+    };
+
+    const sheetsApiClient = createSheetsApiClient({ authClient, fetchImpl });
+    const sheetReader = createSheetReader({ sheetsApiClient, clientStorage });
+    const backupManager = createSheetBackupManager({ sheetsApiClient, storageClient });
+    const updateJournal = createUpdateJournal({ clientStorage });
+    const sheetsWriteClient = createSheetsWriteClient({
+      authClient,
+      fetchImpl,
+      sandboxSpreadsheetIds: [sandboxSheetId],
+      productionWritesEnabled: false,
+    });
+    const sheetUpdater = createSheetUpdater({
+      authClient,
+      sheetReader,
+      sheetsApiClient,
+      sheetsWriteClient,
+      backupManager,
+      updateJournal,
+      clientStorage,
+    });
+
+    const runner = createSequentialAssistedRunner({
+      chromeApi,
+      storageClient,
+      clientStorage,
+      historyStorage,
+      sheetUpdater,
+      sheetBackupManager: backupManager,
+    });
+
+    await runner.startSession({
+      targetDomain: "tsrcomsupply.com",
+      intendedLocation: "Denver, Colorado",
+      unattended: true,
+      searchProviderAuth: {
+        provider: "local_mock_search_provider",
+        credentialType: "local_test_harness",
+        verifiedByProvider: true,
+        searchBaseUrl: baseUrl,
+      },
+      directSheetConfig: {
+        spreadsheetId: sandboxSheetId,
+        worksheetId: "0",
+        worksheetName: "Sheet1",
+        keywordColumn: "C",
+        serpColumn: "G",
+        latestDateColumn: "H",
+      },
+      keywords: [
+        { keyword: "tsr comsupply", rowNumber: 5, rowPosition: 5 },
+        { keyword: "telecom distributor", rowNumber: 6, rowPosition: 6 },
+        { keyword: "telecom equipment suppliers", rowNumber: 7, rowPosition: 7 },
+      ],
+      searchDepth: 50,
+      reportingDate: "2026-12-08",
+      autoUpdateSheet: true,
+      sheetMode: "sandbox",
+      autoApproveSandboxUpdates: true,
+      sandboxConfirmation: { approved: true },
+    });
+
+    const loopRes = await runner.runUnattendedLoop();
+    assert.equal(loopRes.ok, true);
+    assert.equal(loopRes.completed, true);
+    assert.equal(loopRes.session.status, ASSISTED_STATES.COMPLETED);
+
+    // Keyword 1: ranked #2 on Page 1
+    assert.equal(loopRes.session.queue[0].status, TASK_STATUSES.RANKED);
+    assert.equal(loopRes.session.queue[0].position, 2);
+
+    // Keyword 2: auto-paginated across 7 results on Page 1 + 3rd result on Page 2 -> position #10
+    assert.equal(loopRes.session.queue[1].status, TASK_STATUSES.RANKED);
+    assert.equal(loopRes.session.queue[1].position, 10);
+
+    // Keyword 3: verified end of results -> NOT_FOUND
+    assert.equal(loopRes.session.queue[2].status, TASK_STATUSES.NOT_FOUND);
+    assert.equal(loopRes.session.queue[2].position, null);
+
+    // Sandbox sheet updates executed safely via batchUpdate/values update
+    assert.match(loopRes.session.queue[0].sheetUpdateStatus, /Updated row 5/i);
+    assert.ok(writeCalls.length >= 3);
+
+    // Verify CAPTCHA pauses unattended loop without bypassing
+    triggerCaptchaForKw = "telecom distributor";
+    await runner.startSession({
+      targetDomain: "tsrcomsupply.com",
+      intendedLocation: "Denver, Colorado",
+      unattended: true,
+      searchProviderAuth: {
+        provider: "local_mock_search_provider",
+        credentialType: "local_test_harness",
+        verifiedByProvider: true,
+        searchBaseUrl: baseUrl,
+      },
+      keywords: [{ keyword: "tsr comsupply" }, { keyword: "telecom distributor" }],
+      searchDepth: 50,
+    });
+    const capRes = await runner.runUnattendedLoop();
+    assert.equal(capRes.ok, false);
+    assert.equal(capRes.session.status, ASSISTED_STATES.CAPTCHA_PAUSED);
+    assert.equal(capRes.session.queue[0].status, TASK_STATUSES.RANKED);
+    assert.equal(capRes.session.queue[1].status, TASK_STATUSES.PENDING);
+
+    // Verify location mismatch pauses unattended loop
+    triggerCaptchaForKw = null;
+    triggerLocationMismatchForKw = "tsr comsupply";
+    await runner.startSession({
+      targetDomain: "tsrcomsupply.com",
+      intendedLocation: "Denver, Colorado",
+      unattended: true,
+      searchProviderAuth: {
+        provider: "local_mock_search_provider",
+        credentialType: "local_test_harness",
+        verifiedByProvider: true,
+        searchBaseUrl: baseUrl,
+      },
+      keywords: [{ keyword: "tsr comsupply" }],
+      searchDepth: 50,
+    });
+    const locRes = await runner.runUnattendedLoop();
+    assert.equal(locRes.ok, false);
+    assert.equal(locRes.session.status, ASSISTED_STATES.PAUSED);
+    assert.equal(locRes.failedStage, "google_location");
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});

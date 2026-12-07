@@ -141,6 +141,9 @@ export async function handleRuntimeMessage(message, _sender, chromeApi = globalT
     case MESSAGE_TYPES.ASSISTED_OPEN_KEYWORD_SEARCH:
       return sequentialAssistedRunner.openKeywordSearch(message.payload || { userInitiated: true });
 
+    case MESSAGE_TYPES.ASSISTED_RUN_UNATTENDED:
+      return sequentialAssistedRunner.runUnattendedLoop(message.payload || {});
+
     case MESSAGE_TYPES.ASSISTED_INSPECT_PAGE: {
       const p = message.payload || {};
       if (

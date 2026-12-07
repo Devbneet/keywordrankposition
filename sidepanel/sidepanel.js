@@ -307,7 +307,8 @@ function renderSession(session) {
   const busy = Boolean(inFlightOp);
 
   startBtn.disabled = busy || (!isFinished && st !== "Idle");
-  contextualActionsEl?.classList.toggle("hidden", isFinished || st === "Idle");
+  const showManualFallback = !isFinished && st !== "Idle" && session.unattendedAuthorized !== true;
+  contextualActionsEl?.classList.toggle("hidden", !showManualFallback);
   if (searchKwBtn) {
     searchKwBtn.disabled = busy || !isAwaiting;
     searchKwBtn.textContent = curTask?.keyword ? `Search: ${curTask.keyword}` : "Search Current Keyword";
@@ -346,6 +347,7 @@ function renderSession(session) {
 
   if (session.lastError) setBanner("error", session.lastError);
   else if (session.manualInstruction) setBanner("info", session.manualInstruction);
+  else if (session.authorizationNotice) setBanner("info", session.authorizationNotice);
 }
 
 async function runAction(label, fn) {

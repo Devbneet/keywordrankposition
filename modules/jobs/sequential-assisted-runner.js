@@ -54,14 +54,62 @@ function isSupportedGoogleHost(hostname) {
   return SUPPORTED_GOOGLE_HOST_REGEX.test(String(hostname || "").trim());
 }
 
-function classifyGoogleTabUrl(rawUrl) {
+function isLocalMockOrigin(urlOrHost) {
+  return /^(?:https?:\/\/)?(?:localhost|127\.0\.0\.1)(?::\d+)?(?:\/|$)/i.test(String(urlOrHost || "").trim());
+}
+
+export function validateSearchProviderAuthorization(auth) {
+  const unavailableMsg =
+    "Unattended Google searching is unavailable: no verified search-provider authorization is present (a local checkbox or user approval alone does not establish provider authorization).";
+  if (!auth || typeof auth !== "object" || Array.isArray(auth)) {
+    return { authorized: false, reason: unavailableMsg };
+  }
+  if (auth.verifiedByProvider !== true) {
+    return { authorized: false, reason: unavailableMsg };
+  }
+  const provider = String(auth.provider || "").trim();
+  const credentialType = String(auth.credentialType || "").trim();
+  if (provider === "local_mock_search_provider") {
+    const baseUrl = String(auth.searchBaseUrl || "").trim();
+    if (credentialType !== "local_test_harness" || !isLocalMockOrigin(baseUrl)) {
+      return {
+        authorized: false,
+        reason: "Local mock search provider requires credentialType 'local_test_harness' and a localhost/127.0.0.1 searchBaseUrl.",
+      };
+    }
+    return {
+      authorized: true,
+      provider,
+      credentialType,
+      searchBaseUrl: baseUrl.replace(/\/+$/, ""),
+    };
+  }
+  if (provider === "google_authorized_search" || provider === "google_custom_search") {
+    const allowedCreds = new Set(["oauth_token", "api_key", "signed_grant"]);
+    const token = String(auth.grantToken || "").trim();
+    if (!allowedCreds.has(credentialType) || token.length < 12) {
+      return { authorized: false, reason: unavailableMsg };
+    }
+    return {
+      authorized: true,
+      provider,
+      credentialType,
+      searchBaseUrl: null,
+    };
+  }
+  return { authorized: false, reason: unavailableMsg };
+}
+
+function classifyGoogleTabUrl(rawUrl, { authorizedSearchBaseUrl = null } = {}) {
   if (!rawUrl) return { eligible: false, kind: "none" };
   try {
     const parsed = new URL(rawUrl);
     if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
       return { eligible: false, kind: "unsupported_protocol" };
     }
-    if (!isSupportedGoogleHost(parsed.hostname)) {
+    const matchesMockOrigin =
+      Boolean(authorizedSearchBaseUrl) && rawUrl.toLowerCase().startsWith(authorizedSearchBaseUrl.toLowerCase());
+    if (!isSupportedGoogleHost(parsed.hostname) && !matchesMockOrigin) {
       return { eligible: false, kind: "unrelated" };
     }
     const path = parsed.pathname.toLowerCase();
@@ -112,6 +160,7 @@ function validateGoogleSearchPageIdentity({
   expectedPageNumber,
   seenStartOffsets = [],
   expectedNextStartOffset = null,
+  authorizedSearchBaseUrl = null,
 }) {
   if (!pageUrl) {
     return { ok: false, error: "Missing page URL on inspected tab." };
@@ -127,7 +176,9 @@ function validateGoogleSearchPageIdentity({
   }
   const host = parsed.hostname.toLowerCase().replace(/^www\./, "");
   const cleanExpectedDomain = String(expectedGoogleDomain || "google.com").toLowerCase().replace(/^www\./, "");
-  if (host !== cleanExpectedDomain && !host.endsWith(`.${cleanExpectedDomain}`)) {
+  const matchesMockOrigin =
+    Boolean(authorizedSearchBaseUrl) && pageUrl.toLowerCase().startsWith(authorizedSearchBaseUrl.toLowerCase());
+  if (!matchesMockOrigin && host !== cleanExpectedDomain && !host.endsWith(`.${cleanExpectedDomain}`)) {
     return {
       ok: false,
       error: `Inspected tab host '${host}' does not match configured Google domain '${cleanExpectedDomain}'.`,
@@ -510,7 +561,10 @@ export function createSequentialAssistedRunner({
     locationId = null,
     targetDomain = null,
     intendedLocation = "",
-    authorizedAutoSearch = false,
+    searchProviderAuth = null,
+    unattended = false,
+    autoApproveSandboxUpdates = false,
+    sandboxConfirmation = null,
     directSheetConfig = null,
     tabId = null,
     keywords = [],
@@ -589,11 +643,14 @@ export function createSequentialAssistedRunner({
         return { ok: false, error: "At least one keyword is required." };
       }
 
+      const providerAuthCheck = validateSearchProviderAuthorization(searchProviderAuth);
+      const authBaseUrl = providerAuthCheck.authorized ? providerAuthCheck.searchBaseUrl : null;
+
       let selectedTab = null;
       if (tabId !== null && tabId !== undefined && Number.isInteger(Number(tabId))) {
         try {
           const candidate = await withTimeout(chromeApi.tabs.get(Number(tabId)), 4000, "Tab lookup");
-          if (classifyGoogleTabUrl(candidate?.url || "").eligible) {
+          if (classifyGoogleTabUrl(candidate?.url || "", { authorizedSearchBaseUrl: authBaseUrl }).eligible) {
             selectedTab = candidate;
           }
         } catch {
@@ -619,12 +676,33 @@ export function createSequentialAssistedRunner({
         ? [location.locationName || location.targetCity, targetState, location.country].filter(Boolean).join(", ")
         : parsedIntended.expectedLocation;
 
+      const unattendedAuthorized = Boolean(providerAuthCheck.authorized);
+      const authorizationNotice = unattendedAuthorized
+        ? null
+        : providerAuthCheck.reason;
+      const sandboxAutoOk = Boolean(
+        autoApproveSandboxUpdates &&
+          sheetMode === "sandbox" &&
+          sandboxConfirmation?.approved === true
+      );
+
       const session = {
         sessionId,
         clientId: resolvedClientId,
         clientName: isDirectMode ? "Direct Session" : client.clientName,
         isDirectMode,
-        authorizedAutoSearch: Boolean(authorizedAutoSearch),
+        unattendedRequested: Boolean(unattended),
+        unattendedAuthorized,
+        authorizedAutoSearch: unattendedAuthorized,
+        searchProvider: unattendedAuthorized
+          ? {
+              provider: providerAuthCheck.provider,
+              credentialType: providerAuthCheck.credentialType,
+              searchBaseUrl: providerAuthCheck.searchBaseUrl || null,
+            }
+          : null,
+        authorizationNotice,
+        autoApproveSandboxUpdates: sandboxAutoOk,
         directSheetConfig: isDirectMode ? activeSheetConfig : null,
         targetDomain: cleanDomain,
         locationId: location ? location.locationId : null,
@@ -678,9 +756,11 @@ export function createSequentialAssistedRunner({
         locationStatusLabel: `Expected: ${expectedLocation} · External (GS Location Changer)`,
         sheetUpdateStatus: autoUpdateSheet ? "Preview will be prepared on completion" : "Disabled",
         lastError: null,
-        manualInstruction: selectedTab
-          ? `Click 'Search Current Keyword' to search '${queue[0].keyword}' in Tab #${selectedTab.id} with GS Location Changer active.`
-          : `Click 'Search Current Keyword' to open Google Search for '${queue[0].keyword}', or select an open Google tab.`,
+        manualInstruction: unattendedAuthorized
+          ? `Authorized unattended search (${providerAuthCheck.provider}) ready for '${queue[0].keyword}'.`
+          : selectedTab
+            ? `Unattended Google search unavailable (no provider authorization). Click 'Search Current Keyword' to search '${queue[0].keyword}' in Tab #${selectedTab.id}.`
+            : `Unattended Google search unavailable (no provider authorization). Click 'Search Current Keyword' to open Google Search for '${queue[0].keyword}'.`,
         queue,
         createdAt: new Date().toISOString(),
         updatedAt: new Date().toISOString(),
@@ -712,13 +792,14 @@ export function createSequentialAssistedRunner({
       locationId: session.locationId,
     };
 
+    const explicitHeaderUsed = session.reusedDateColumnLabel || "";
     const prevRes = await sheetUpdater.generatePreview({
       clientId: session.clientId,
       locationId: session.locationId,
       job: jobStub,
       tasks: [completedTask],
       reportingDate: session.reportingDate,
-      explicitHeaderLabel: session.reusedDateColumnLabel || "",
+      explicitHeaderLabel: explicitHeaderUsed,
       directSheetConfig: session.directSheetConfig || null,
     });
     if (!prevRes?.ok) {
@@ -729,7 +810,7 @@ export function createSequentialAssistedRunner({
       session.reusedDateColumnLabel = prevRes.preview.dateHeaderLabel;
     }
 
-    completedTask.pendingPreview = prevRes.preview;
+    completedTask.pendingPreview = { ...prevRes.preview, explicitHeaderUsed };
     completedTask.preWriteSnapshotFingerprint = prevRes.snapshot?.structureFingerprint || null;
 
     return {
@@ -945,6 +1026,7 @@ export function createSequentialAssistedRunner({
         expectedPageNumber: session.currentPageNumber,
         seenStartOffsets: session.seenStartOffsets || [],
         expectedNextStartOffset: session.expectedNextStartOffset ?? null,
+        authorizedSearchBaseUrl: session.searchProvider?.searchBaseUrl || null,
       });
       if (!pageIdCheck.ok) {
         session.lastDiagnostics = buildSearchDiagnostics({
@@ -1152,6 +1234,66 @@ export function createSequentialAssistedRunner({
         await assertOperationStillValid(op, session.sessionId);
         currentTask.sheetUpdateStatus = sheetRes.status;
         session.sheetUpdateStatus = sheetRes.status;
+
+        if (
+          payload?.autoExecuteSandbox === true &&
+          session.autoApproveSandboxUpdates === true &&
+          session.sheetMode === "sandbox" &&
+          currentTask.pendingPreview &&
+          sheetBackupManager &&
+          sheetUpdater
+        ) {
+          const preview = currentTask.pendingPreview;
+          const bkpRes = await withTimeout(
+            sheetBackupManager.createAndVerifyBackup({
+              clientId: session.clientId,
+              spreadsheetId: preview.spreadsheetId,
+              worksheetId: preview.worksheetId,
+              worksheetName: preview.worksheetName,
+              jobId: session.sessionId,
+              approvedPlanFingerprint: preview.planFingerprint,
+              preWriteSnapshotFingerprint: currentTask.preWriteSnapshotFingerprint || null,
+            }),
+            20000,
+            "Spreadsheet backup"
+          );
+          if (!bkpRes?.ok) {
+            currentTask.sheetUpdateStatus = `Sandbox backup failed: ${bkpRes?.error || "Unknown error"}`;
+            session.sheetUpdateStatus = currentTask.sheetUpdateStatus;
+          } else {
+            inFlightSheetWrite = true;
+            try {
+              const execRes = await withTimeout(
+                sheetUpdater.executeApprovedUpdate({
+                  clientId: session.clientId,
+                  locationId: session.locationId,
+                  job: { jobId: session.sessionId, clientId: session.clientId, locationId: session.locationId },
+                  tasks: [currentTask],
+                  approvedPreview: preview,
+                  approvalConfirmation: true,
+                  backupId: bkpRes.backup.backupId,
+                  reportingDate: session.reportingDate,
+                  explicitHeaderLabel: preview.explicitHeaderUsed ?? "",
+                  mode: "sandbox",
+                  dryRun: false,
+                  directSheetConfig: session.directSheetConfig || null,
+                }),
+                25000,
+                "Spreadsheet batch update"
+              );
+              currentTask.sheetUpdateStatus = execRes?.ok
+                ? `Updated row ${currentTask.rowPosition} in col ${preview.targetDateColumn} (sandbox)`
+                : `Sandbox update blocked: ${execRes?.error || "Unknown error"}`;
+              if (execRes?.ok) {
+                currentTask.pendingPreview = null;
+              }
+              session.sheetUpdateStatus = currentTask.sheetUpdateStatus;
+            } finally {
+              inFlightSheetWrite = false;
+            }
+          }
+        }
+
         session.currentPosition = currentTask.position;
         session.currentRankingUrl = currentTask.rankingUrl;
         session.lastCompletedTask = {
@@ -1200,7 +1342,13 @@ export function createSequentialAssistedRunner({
         : `Checked ${calc.checkedResults}/${session.searchDepth} organic results (no Next button detected). Scroll/navigate or click 'Skip' if incomplete.`;
       session.updatedAt = new Date().toISOString();
       await saveSession(session);
-      return { ok: true, keywordFinished: false, session };
+      return {
+        ok: true,
+        keywordFinished: false,
+        needsNextPage: Boolean(parsed.nextPageUrl),
+        nextPageUrl: parsed.nextPageUrl || null,
+        session,
+      };
     }, { timeoutMs: 25000 });
   }
 
@@ -1383,11 +1531,13 @@ export function createSequentialAssistedRunner({
       ) {
         return { ok: false, error: `Session is '${session.status}'. Resume or start a new check first.`, session };
       }
-      if (!userInitiated && session.authorizedAutoSearch !== true) {
+      if (!userInitiated && session.unattendedAuthorized !== true) {
         return {
           ok: false,
           authorizationRequired: true,
-          error: "Automatic search navigation requires explicit search-provider authorization. Click 'Search Current Keyword' instead.",
+          error:
+            session.authorizationNotice ||
+            "Unattended Google searching is unavailable: no verified search-provider authorization is present.",
           session,
         };
       }
@@ -1397,13 +1547,19 @@ export function createSequentialAssistedRunner({
       }
 
       const cleanDomain = String(session.locationConfig?.googleDomain || "google.com").replace(/^www\./, "");
-      const searchUrl = `https://www.${cleanDomain}/search?q=${encodeURIComponent(currentTask.keyword)}`;
+      const searchUrl = session.searchProvider?.searchBaseUrl
+        ? `${session.searchProvider.searchBaseUrl}/search?q=${encodeURIComponent(currentTask.keyword)}`
+        : `https://www.${cleanDomain}/search?q=${encodeURIComponent(currentTask.keyword)}`;
 
       let targetTab = null;
       if (session.tabId !== null && session.tabId !== undefined && chromeApi?.tabs?.get) {
         try {
           const existing = await withTimeout(chromeApi.tabs.get(session.tabId), 4000, "Tab lookup");
-          if (classifyGoogleTabUrl(existing?.url || "").eligible) {
+          if (
+            classifyGoogleTabUrl(existing?.url || "", {
+              authorizedSearchBaseUrl: session.searchProvider?.searchBaseUrl || null,
+            }).eligible
+          ) {
             targetTab = existing;
           }
         } catch {
@@ -1446,12 +1602,48 @@ export function createSequentialAssistedRunner({
     }, { timeoutMs: 15000 });
   }
 
+  async function openNextPageSearch() {
+    return withActionLock("openNextPageSearch", async (op) => {
+      const session = await loadSession();
+      if (!session) return { ok: false, error: "No active sequential session." };
+      op.sessionId = session.sessionId;
+      if (session.unattendedAuthorized !== true) {
+        return {
+          ok: false,
+          authorizationRequired: true,
+          error:
+            session.authorizationNotice ||
+            "Unattended pagination requires verified search-provider authorization.",
+          session,
+        };
+      }
+      if (!session.nextPageUrl || session.tabId === null || session.tabId === undefined) {
+        return { ok: false, error: "No next-page URL or tracked tab available for pagination.", session };
+      }
+      if (!chromeApi?.tabs?.update) {
+        return { ok: false, error: "Chrome tabs.update API unavailable for pagination.", session };
+      }
+      const updated = await withTimeout(
+        chromeApi.tabs.update(session.tabId, { url: session.nextPageUrl, active: true }),
+        5000,
+        "Tab pagination navigation"
+      );
+      session.tabUrl = updated?.url || session.nextPageUrl;
+      session.status = ASSISTED_STATES.AWAITING_USER_SEARCH;
+      session.updatedAt = new Date().toISOString();
+      await saveSession(session);
+      return { ok: true, nextPageUrl: session.nextPageUrl, session };
+    }, { timeoutMs: 15000 });
+  }
+
   async function handleTabNavigationComplete({ tabId, url } = {}) {
     const session = await loadSession().catch(() => null);
     if (!session || session.tabId !== tabId || session.status !== ASSISTED_STATES.AWAITING_USER_SEARCH) {
       return { ok: true, ignored: true };
     }
-    const info = classifyGoogleTabUrl(url || "");
+    const info = classifyGoogleTabUrl(url || "", {
+      authorizedSearchBaseUrl: session.searchProvider?.searchBaseUrl || null,
+    });
     if (!info.eligible) {
       session.status = ASSISTED_STATES.PAUSED;
       session.lastError = `Tracked Google tab navigated to an unrelated page (${url || "unknown"}). Return to Google Search or select a Google tab and click Resume.`;
@@ -1478,7 +1670,93 @@ export function createSequentialAssistedRunner({
         return { ok: true, queryMismatch: true, session };
       }
     }
-    return inspectCurrentTabPage({ autoAdvance: true });
+    const inspectRes = await inspectCurrentTabPage({
+      autoAdvance: true,
+      autoExecuteSandbox: Boolean(session.unattendedAuthorized && session.autoApproveSandboxUpdates),
+    });
+    if (session.unattendedAuthorized === true && inspectRes?.ok) {
+      if (inspectRes.needsNextPage && inspectRes.nextPageUrl) {
+        const pageNav = await openNextPageSearch();
+        return { ...inspectRes, nextPageTriggered: pageNav.ok, session: pageNav.session || inspectRes.session };
+      }
+      if (
+        inspectRes.autoAdvanced &&
+        inspectRes.session?.status === ASSISTED_STATES.AWAITING_USER_SEARCH
+      ) {
+        const nextNav = await openKeywordSearch({ userInitiated: false });
+        return { ...inspectRes, nextKeywordTriggered: nextNav.ok, session: nextNav.session || inspectRes.session };
+      }
+    }
+    return inspectRes;
+  }
+
+  async function runUnattendedLoop({ maxSteps = 200 } = {}) {
+    let session = await loadSession();
+    if (!session) {
+      return { ok: false, error: "No active sequential session." };
+    }
+    if (session.unattendedAuthorized !== true) {
+      return {
+        ok: false,
+        authorizationUnavailable: true,
+        error:
+          session.authorizationNotice ||
+          "Unattended Google searching is unavailable: no verified search-provider authorization is present.",
+        session,
+      };
+    }
+
+    let steps = 0;
+    while (steps < maxSteps) {
+      steps += 1;
+      session = await loadSession();
+      if (
+        !session ||
+        session.status === ASSISTED_STATES.COMPLETED ||
+        session.status === ASSISTED_STATES.STOPPED
+      ) {
+        return { ok: true, completed: session?.status === ASSISTED_STATES.COMPLETED, steps, session };
+      }
+      if (
+        session.status === ASSISTED_STATES.PAUSED ||
+        session.status === ASSISTED_STATES.CAPTCHA_PAUSED ||
+        session.status === ASSISTED_STATES.RECOVERY_REQUIRED
+      ) {
+        return { ok: false, paused: true, steps, error: session.lastError, session };
+      }
+
+      if ((session.accumulatedPages || []).length === 0) {
+        const openRes = await openKeywordSearch({ userInitiated: false });
+        if (!openRes?.ok) {
+          return { ok: false, steps, ...openRes };
+        }
+      }
+
+      const stepRes = await inspectCurrentTabPage({
+        autoAdvance: true,
+        autoExecuteSandbox: Boolean(session.autoApproveSandboxUpdates),
+      });
+      if (!stepRes?.ok) {
+        return { ok: false, steps, ...stepRes };
+      }
+      if (stepRes.session?.status === ASSISTED_STATES.COMPLETED) {
+        return { ok: true, completed: true, steps, session: stepRes.session };
+      }
+      if (stepRes.needsNextPage && stepRes.nextPageUrl) {
+        const nextPageRes = await openNextPageSearch();
+        if (!nextPageRes?.ok) {
+          return { ok: false, steps, ...nextPageRes };
+        }
+      }
+    }
+
+    const finalSession = await loadSession();
+    return {
+      ok: false,
+      error: `Unattended loop reached maxSteps (${maxSteps}) before completing queue.`,
+      steps,
+      session: finalSession,
+    };
   }
 
   async function handleTabRemoved({ tabId } = {}) {
@@ -1502,6 +1780,8 @@ export function createSequentialAssistedRunner({
     listEligibleSearchTabs,
     attachSearchTab,
     openKeywordSearch,
+    openNextPageSearch,
+    runUnattendedLoop,
     handleTabNavigationComplete,
     handleTabRemoved,
     startSession,
