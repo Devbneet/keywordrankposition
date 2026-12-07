@@ -351,7 +351,12 @@ test("Google Account connection state reflects actual OAuth token and Side Panel
   assert.match(html, /id="sp-domain"/);
   assert.match(html, /id="sp-depth"/);
   assert.match(html, /id="btn-sp-start"/);
-  assert.match(html, /id="sp-contextual-actions" class="hidden"/);
+  assert.match(html, /id="btn-sp-pause"/);
+  assert.match(html, /id="btn-sp-resume"/);
+  assert.match(html, /id="btn-sp-stop"/);
+  assert.doesNotMatch(html, /id="btn-sp-inspect"/);
+  assert.doesNotMatch(html, /id="btn-sp-next"/);
+  assert.doesNotMatch(html, /id="sp-tab-select"/);
   assert.match(html, /<details id="sp-col-settings"/);
 });
 

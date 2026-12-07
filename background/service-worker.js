@@ -78,6 +78,7 @@ function getOrCreateServices(chromeApi = globalThis.chrome, { fetchImpl = global
     sheetUpdater,
     sheetBackupManager,
     searchLock,
+    fetchImpl,
   });
 
   const services = {
@@ -129,8 +130,13 @@ export async function handleRuntimeMessage(message, _sender, chromeApi = globalT
     case MESSAGE_TYPES.ASSISTED_GET_STATUS:
       return sequentialAssistedRunner.getStatus();
 
-    case MESSAGE_TYPES.ASSISTED_START:
-      return sequentialAssistedRunner.startSession(message.payload || {});
+    case MESSAGE_TYPES.ASSISTED_START: {
+      const p = message.payload || {};
+      return sequentialAssistedRunner.startSession({
+        ...p,
+        autoStart: p.autoStart !== false,
+      });
+    }
 
     case MESSAGE_TYPES.ASSISTED_LIST_TABS:
       return sequentialAssistedRunner.listEligibleSearchTabs();
@@ -168,8 +174,13 @@ export async function handleRuntimeMessage(message, _sender, chromeApi = globalT
     case MESSAGE_TYPES.ASSISTED_PAUSE:
       return sequentialAssistedRunner.pauseSession();
 
-    case MESSAGE_TYPES.ASSISTED_RESUME:
-      return sequentialAssistedRunner.resumeSession(message.payload || {});
+    case MESSAGE_TYPES.ASSISTED_RESUME: {
+      const p = message.payload || {};
+      return sequentialAssistedRunner.resumeSession({
+        ...p,
+        autoResume: p.autoResume !== false,
+      });
+    }
 
     case MESSAGE_TYPES.ASSISTED_STOP:
       return sequentialAssistedRunner.stopSession();

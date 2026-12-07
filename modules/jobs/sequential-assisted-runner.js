@@ -60,44 +60,95 @@ function isLocalMockOrigin(urlOrHost) {
 
 export function validateSearchProviderAuthorization(auth) {
   const unavailableMsg =
-    "Unattended Google searching is unavailable: no verified search-provider authorization is present (a local checkbox or user approval alone does not establish provider authorization).";
+    "Unattended Google searching is unavailable: no verified search-provider authorization is present (a local checkbox or credential flag alone does not establish provider authorization).";
   if (!auth || typeof auth !== "object" || Array.isArray(auth)) {
     return { authorized: false, reason: unavailableMsg };
   }
-  if (auth.verifiedByProvider !== true) {
-    return { authorized: false, reason: unavailableMsg };
-  }
   const provider = String(auth.provider || "").trim();
-  const credentialType = String(auth.credentialType || "").trim();
   if (provider === "local_mock_search_provider") {
     const baseUrl = String(auth.searchBaseUrl || "").trim();
-    if (credentialType !== "local_test_harness" || !isLocalMockOrigin(baseUrl)) {
+    if (!isLocalMockOrigin(baseUrl)) {
       return {
         authorized: false,
-        reason: "Local mock search provider requires credentialType 'local_test_harness' and a localhost/127.0.0.1 searchBaseUrl.",
+        reason: "Local mock search provider requires a localhost/127.0.0.1 searchBaseUrl.",
       };
     }
     return {
       authorized: true,
+      requiresLiveProbe: true,
       provider,
-      credentialType,
+      credentialType: "local_test_harness",
       searchBaseUrl: baseUrl.replace(/\/+$/, ""),
     };
   }
-  if (provider === "google_authorized_search" || provider === "google_custom_search") {
-    const allowedCreds = new Set(["oauth_token", "api_key", "signed_grant"]);
-    const token = String(auth.grantToken || "").trim();
-    if (!allowedCreds.has(credentialType) || token.length < 12) {
+  if (provider === "google_custom_search") {
+    const apiKey = String(auth.apiKey || "").trim();
+    const cx = String(auth.cx || "").trim();
+    if (apiKey.length < 16 || cx.length < 8) {
       return { authorized: false, reason: unavailableMsg };
     }
     return {
       authorized: true,
+      requiresLiveProbe: true,
       provider,
-      credentialType,
+      credentialType: "google_custom_search_api",
       searchBaseUrl: null,
     };
   }
   return { authorized: false, reason: unavailableMsg };
+}
+
+export async function verifySearchProviderAccess(auth, { fetchImpl = globalThis.fetch } = {}) {
+  const pre = validateSearchProviderAuthorization(auth);
+  if (!pre.authorized) return pre;
+
+  if (typeof fetchImpl !== "function") {
+    return {
+      authorized: false,
+      reason: "Unattended Google searching is unavailable: HTTP verification client is unavailable.",
+    };
+  }
+
+  try {
+    if (pre.provider === "local_mock_search_provider") {
+      const resp = await fetchImpl(`${pre.searchBaseUrl}/auth-status`);
+      if (!resp?.ok) {
+        return {
+          authorized: false,
+          reason: `Local mock search provider authorization check failed (HTTP ${resp?.status || "error"}).`,
+        };
+      }
+      const data = await resp.json().catch(() => null);
+      if (data?.authorized !== true) {
+        return {
+          authorized: false,
+          reason: "Local mock search provider did not confirm authorization.",
+        };
+      }
+      return { ...pre, verified: true };
+    }
+
+    if (pre.provider === "google_custom_search") {
+      const probeUrl = `https://www.googleapis.com/customsearch/v1?key=${encodeURIComponent(
+        auth.apiKey
+      )}&cx=${encodeURIComponent(auth.cx)}&q=test&num=1`;
+      const resp = await fetchImpl(probeUrl);
+      if (!resp?.ok) {
+        return {
+          authorized: false,
+          reason: `Google Custom Search API authorization failed (HTTP ${resp?.status || "error"}).`,
+        };
+      }
+      return { ...pre, verified: true };
+    }
+  } catch (err) {
+    return {
+      authorized: false,
+      reason: `Search-provider authorization verification failed: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+
+  return { authorized: false, reason: "Unsupported search provider." };
 }
 
 function classifyGoogleTabUrl(rawUrl, { authorizedSearchBaseUrl = null } = {}) {
@@ -258,6 +309,7 @@ export function createSequentialAssistedRunner({
   sheetUpdater = null,
   sheetBackupManager = null,
   searchLock = null,
+  fetchImpl = globalThis.fetch?.bind(globalThis),
 } = {}) {
   if (!storageClient) {
     throw new Error("storageClient is required for createSequentialAssistedRunner.");
@@ -554,6 +606,16 @@ export function createSequentialAssistedRunner({
       await saveSession(session);
       return { ok: true, session };
     }, { timeoutMs: 15000 });
+
+    if (!res?.ok || !autoResume || !res.session?.unattendedAuthorized) {
+      return res;
+    }
+    if (res.session.nextPageUrl) {
+      const nextPageRes = await openNextPageSearch();
+      return nextPageRes?.ok ? { ok: true, resumedNavigation: true, session: nextPageRes.session } : res;
+    }
+    const openRes = await openKeywordSearch({ userInitiated: false });
+    return openRes?.ok ? { ok: true, resumedNavigation: true, session: openRes.session } : res;
   }
 
   async function startSession({
@@ -563,6 +625,7 @@ export function createSequentialAssistedRunner({
     intendedLocation = "",
     searchProviderAuth = null,
     unattended = false,
+    autoStart = false,
     autoApproveSandboxUpdates = false,
     sandboxConfirmation = null,
     directSheetConfig = null,
@@ -573,7 +636,7 @@ export function createSequentialAssistedRunner({
     autoUpdateSheet = false,
     sheetMode = "dry-run",
   } = {}) {
-    return withActionLock("startSession", async () => {
+    const startRes = await withActionLock("startSession", async () => {
       if (searchLock && searchLock.owner) {
         return { ok: false, error: `Cannot start assisted workflow while '${searchLock.owner}' is active.` };
       }
@@ -643,7 +706,7 @@ export function createSequentialAssistedRunner({
         return { ok: false, error: "At least one keyword is required." };
       }
 
-      const providerAuthCheck = validateSearchProviderAuthorization(searchProviderAuth);
+      const providerAuthCheck = await verifySearchProviderAccess(searchProviderAuth, { fetchImpl });
       const authBaseUrl = providerAuthCheck.authorized ? providerAuthCheck.searchBaseUrl : null;
 
       let selectedTab = null;
@@ -773,6 +836,13 @@ export function createSequentialAssistedRunner({
       }
       return { ok: true, session: saved.session };
     });
+
+    if (!startRes?.ok || !autoStart || !startRes.session?.unattendedAuthorized) {
+      return startRes;
+    }
+
+    const openRes = await openKeywordSearch({ userInitiated: false });
+    return openRes?.ok ? { ok: true, startedNavigation: true, session: openRes.session } : startRes;
   }
 
   async function prepareSheetPreviewForTask(session, completedTask) {
@@ -1437,8 +1507,8 @@ export function createSequentialAssistedRunner({
     });
   }
 
-  async function resumeSession({ confirmAccessRestored = false } = {}) {
-    return withActionLock("resumeSession", async (op) => {
+  async function resumeSession({ confirmAccessRestored = false, autoResume = false } = {}) {
+    const res = await withActionLock("resumeSession", async (op) => {
       const session = await loadSession();
       if (!session) return { ok: false, error: "No active sequential assisted session." };
       op.sessionId = session.sessionId;
@@ -1479,6 +1549,16 @@ export function createSequentialAssistedRunner({
       await saveSession(session);
       return { ok: true, session };
     }, { timeoutMs: 15000 });
+
+    if (!res?.ok || !autoResume || !res.session?.unattendedAuthorized) {
+      return res;
+    }
+    if (res.session.nextPageUrl) {
+      const nextPageRes = await openNextPageSearch();
+      return nextPageRes?.ok ? { ok: true, resumedNavigation: true, session: nextPageRes.session } : res;
+    }
+    const openRes = await openKeywordSearch({ userInitiated: false });
+    return openRes?.ok ? { ok: true, resumedNavigation: true, session: openRes.session } : res;
   }
 
   async function stopSession() {

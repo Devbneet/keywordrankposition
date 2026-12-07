@@ -9,6 +9,7 @@ import {
   ASSISTED_STATES,
   createSequentialAssistedRunner,
   validateSearchProviderAuthorization,
+  verifySearchProviderAccess,
 } from "../modules/jobs/sequential-assisted-runner.js";
 import { createGoogleAuthClient, READONLY_SHEETS_SCOPE } from "../modules/sheets/google-auth.js";
 import { createSheetBackupManager } from "../modules/sheets/sheet-backup-manager.js";
@@ -103,28 +104,41 @@ function createLocalServerChrome({ baseUrl }) {
   };
 }
 
-test("Search-provider authorization rejects local booleans/checkboxes and reports unattended Google search unavailable", async () => {
+test("Search-provider authorization rejects local booleans/checkboxes and requires genuine provider verification", async () => {
   assert.equal(validateSearchProviderAuthorization(null).authorized, false);
   assert.equal(validateSearchProviderAuthorization(true).authorized, false);
-  assert.equal(validateSearchProviderAuthorization({ userConfirmed: true, verifiedByProvider: false }).authorized, false);
+  assert.equal(validateSearchProviderAuthorization({ userConfirmed: true, verifiedByProvider: true }).authorized, false);
   assert.equal(
     validateSearchProviderAuthorization({
-      provider: "google_authorized_search",
-      credentialType: "user_checkbox",
-      verifiedByProvider: true,
-      grantToken: "short",
+      provider: "google_custom_search",
+      apiKey: "short",
+      cx: "cx",
     }).authorized,
     false
   );
   assert.equal(
     validateSearchProviderAuthorization({
       provider: "local_mock_search_provider",
-      credentialType: "local_test_harness",
-      verifiedByProvider: true,
       searchBaseUrl: "https://www.google.com",
     }).authorized,
     false
   );
+
+  // Google Custom Search API rejected when HTTP returns 403
+  const gcsDenied = await verifySearchProviderAccess(
+    { provider: "google_custom_search", apiKey: "AIzaSyTestKey1234567890", cx: "1234567890:abc" },
+    { fetchImpl: async () => ({ ok: false, status: 403 }) }
+  );
+  assert.equal(gcsDenied.authorized, false);
+  assert.match(gcsDenied.reason, /403/);
+
+  // Google Custom Search API accepted only when provider endpoint verifies HTTP 200
+  const gcsOk = await verifySearchProviderAccess(
+    { provider: "google_custom_search", apiKey: "AIzaSyTestKey1234567890", cx: "1234567890:abc" },
+    { fetchImpl: async () => ({ ok: true, status: 200 }) }
+  );
+  assert.equal(gcsOk.authorized, true);
+  assert.equal(gcsOk.verified, true);
 
   const chromeApi = createLocalServerChrome({ baseUrl: "https://www.google.com" });
   const storageClient = createStorageClient(chromeApi.storage.local);
@@ -134,10 +148,12 @@ test("Search-provider authorization rejects local booleans/checkboxes and report
     targetDomain: "tsrcomsupply.com",
     intendedLocation: "Denver, Colorado",
     unattended: true,
-    searchProviderAuth: { localCheckbox: true, verifiedByProvider: false },
+    autoStart: true,
+    searchProviderAuth: { localCheckbox: true, verifiedByProvider: true },
     keywords: [{ keyword: "tsr comsupply", rowPosition: 5 }],
   });
   assert.equal(startRes.ok, true);
+  assert.equal(startRes.startedNavigation, undefined);
   assert.equal(startRes.session.unattendedAuthorized, false);
   assert.match(startRes.session.authorizationNotice, /Unattended Google searching is unavailable/i);
 
@@ -154,6 +170,11 @@ test("Complete 10-step unattended sequential loop executes end-to-end against lo
 
   const server = http.createServer((req, res) => {
     const reqUrl = new URL(req.url, `http://127.0.0.1:${serverPort}`);
+    if (reqUrl.pathname === "/auth-status") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ authorized: true, provider: "local_mock_search_provider" }));
+      return;
+    }
     const q = reqUrl.searchParams.get("q") || "";
     const start = Number(reqUrl.searchParams.get("start") || 0);
 
@@ -344,14 +365,13 @@ test("Complete 10-step unattended sequential loop executes end-to-end against lo
       sheetBackupManager: backupManager,
     });
 
-    await runner.startSession({
+    const startAuto = await runner.startSession({
       targetDomain: "tsrcomsupply.com",
       intendedLocation: "Denver, Colorado",
       unattended: true,
+      autoStart: true,
       searchProviderAuth: {
         provider: "local_mock_search_provider",
-        credentialType: "local_test_harness",
-        verifiedByProvider: true,
         searchBaseUrl: baseUrl,
       },
       directSheetConfig: {
@@ -374,6 +394,9 @@ test("Complete 10-step unattended sequential loop executes end-to-end against lo
       autoApproveSandboxUpdates: true,
       sandboxConfirmation: { approved: true },
     });
+    assert.equal(startAuto.ok, true);
+    assert.equal(startAuto.startedNavigation, true);
+    assert.match(startAuto.session.tabUrl, /q=tsr%20comsupply/);
 
     const loopRes = await runner.runUnattendedLoop();
     assert.equal(loopRes.ok, true);

@@ -27,21 +27,11 @@ const registerSandboxBtn = document.getElementById("btn-sp-register-sandbox");
 
 const domainInput = document.getElementById("sp-domain");
 const depthSelect = document.getElementById("sp-depth");
-const intendedLocationInput = document.getElementById("sp-intended-location");
-const confirmGsLocChk = document.getElementById("sp-confirm-gs-loc");
 const googleLocEl = document.getElementById("sp-google-loc");
 
-const tabSelect = document.getElementById("sp-tab-select");
-const refreshTabsBtn = document.getElementById("btn-sp-refresh-tabs");
-const attachTabBtn = document.getElementById("btn-sp-attach-tab");
 const bannerEl = document.getElementById("sp-banner");
 
 const startBtn = document.getElementById("btn-sp-start");
-const contextualActionsEl = document.getElementById("sp-contextual-actions");
-const searchKwBtn = document.getElementById("btn-sp-search-kw");
-const inspectBtn = document.getElementById("btn-sp-inspect");
-const nextBtn = document.getElementById("btn-sp-next");
-const skipBtn = document.getElementById("btn-sp-skip");
 const pauseBtn = document.getElementById("btn-sp-pause");
 const resumeBtn = document.getElementById("btn-sp-resume");
 const stopBtn = document.getElementById("btn-sp-stop");
@@ -94,8 +84,6 @@ async function savePrefs() {
     serpColumn: colSerpInput.value.trim().toUpperCase() || "G",
     latestDateColumn: colDateInput.value.trim().toUpperCase() || "H",
     targetDomain: domainInput.value.trim(),
-    intendedLocation: intendedLocationInput?.value.trim() || "",
-    confirmGsLoc: Boolean(confirmGsLocChk?.checked),
     searchDepth: Number(depthSelect.value) || 50,
     subset: subsetSelect.value || "all",
     sheetMode: sheetModeSelect.value || "dry-run",
@@ -113,8 +101,6 @@ async function loadPrefs() {
   if (p.serpColumn) colSerpInput.value = p.serpColumn;
   if (p.latestDateColumn) colDateInput.value = p.latestDateColumn;
   if (p.targetDomain) domainInput.value = p.targetDomain;
-  if (p.intendedLocation && intendedLocationInput) intendedLocationInput.value = p.intendedLocation;
-  if (typeof p.confirmGsLoc === "boolean" && confirmGsLocChk) confirmGsLocChk.checked = p.confirmGsLoc;
   if (p.searchDepth) depthSelect.value = String(p.searchDepth);
   if (p.reportingDate) reportingDateValue = p.reportingDate;
   if (p.subset) subsetSelect.value = p.subset;
@@ -260,11 +246,6 @@ function renderSession(session) {
     recentCountEl.textContent = "0";
     recentTbody.replaceChildren();
     startBtn.disabled = Boolean(inFlightOp);
-    contextualActionsEl?.classList.add("hidden");
-    if (searchKwBtn) searchKwBtn.disabled = true;
-    inspectBtn.disabled = true;
-    nextBtn.disabled = true;
-    skipBtn.disabled = true;
     pauseBtn.disabled = true;
     resumeBtn.disabled = true;
     stopBtn.disabled = !inFlightOp;
@@ -307,16 +288,6 @@ function renderSession(session) {
   const busy = Boolean(inFlightOp);
 
   startBtn.disabled = busy || (!isFinished && st !== "Idle");
-  const showManualFallback = !isFinished && st !== "Idle" && session.unattendedAuthorized !== true;
-  contextualActionsEl?.classList.toggle("hidden", !showManualFallback);
-  if (searchKwBtn) {
-    searchKwBtn.disabled = busy || !isAwaiting;
-    searchKwBtn.textContent = curTask?.keyword ? `Search: ${curTask.keyword}` : "Search Current Keyword";
-  }
-  attachTabBtn.disabled = busy || isFinished;
-  inspectBtn.disabled = busy || !isAwaiting || !session.tabId;
-  nextBtn.disabled = busy || !isReadyNext;
-  skipBtn.disabled = busy || isFinished || st === "Idle";
   pauseBtn.disabled = busy || (!isAwaiting && !isReadyNext);
   resumeBtn.disabled = busy || !isPaused;
   stopBtn.disabled = isFinished && !busy;
@@ -339,10 +310,6 @@ function renderSession(session) {
       tr.appendChild(td);
     }
     recentTbody.appendChild(tr);
-  }
-
-  if (session.tabId && [...tabSelect.options].some((o) => o.value === String(session.tabId))) {
-    tabSelect.value = String(session.tabId);
   }
 
   if (session.lastError) setBanner("error", session.lastError);
@@ -385,8 +352,6 @@ depthSelect.addEventListener("change", () => {
   savePrefs();
 });
 domainInput.addEventListener("change", savePrefs);
-intendedLocationInput?.addEventListener("change", savePrefs);
-confirmGsLocChk?.addEventListener("change", savePrefs);
 sheetModeSelect.addEventListener("change", () => {
   savePrefs();
   renderSession(activeSession);
@@ -415,28 +380,11 @@ registerSandboxBtn.addEventListener("click", async () => {
   setBanner(res?.ok ? "ok" : "error", res?.ok ? `Authorized sandbox sheet ${spreadsheetId}.` : res?.error || "Failed.");
 });
 
-refreshTabsBtn.addEventListener("click", () => refreshTabs());
-attachTabBtn.addEventListener("click", async () => {
-  const tabId = Number(tabSelect.value);
-  if (!Number.isInteger(tabId) || tabId <= 0) return setBanner("error", "Select an open Google Search tab first.");
-  await runAction("Selecting tab", async () => {
-    const res = await chrome.runtime.sendMessage({ type: MESSAGE_TYPES.ASSISTED_ATTACH_TAB, payload: { tabId } });
-    if (res?.session) renderSession(res.session);
-    if (!res?.ok) setBanner("error", res?.error || "Could not attach tab.");
-  });
-});
-
 startBtn.addEventListener("click", async () => {
   const keywords = getSelectedKeywords();
   if (keywords.length === 0) return setBanner("error", "Load keywords from Google Sheets or enter custom keywords first.");
   const targetDomain = domainInput.value.trim();
   if (!targetDomain) return setBanner("error", "Enter your target website domain first.");
-  const intendedLocation = intendedLocationInput?.value.trim() || "";
-  if (intendedLocation && confirmGsLocChk && !confirmGsLocChk.checked) {
-    const ok = window.confirm(`Confirm GS Location Changer is set to '${intendedLocation}' before starting?`);
-    if (!ok) return;
-    confirmGsLocChk.checked = true;
-  }
   await savePrefs();
 
   await runAction("Starting check", async () => {
@@ -453,60 +401,25 @@ startBtn.addEventListener("click", async () => {
         }
       : null;
 
+    const mode = sheetModeSelect.value || "dry-run";
     const res = await chrome.runtime.sendMessage({
       type: MESSAGE_TYPES.ASSISTED_START,
       payload: {
         targetDomain,
-        intendedLocation,
         directSheetConfig,
-        tabId: tabSelect.value ? Number(tabSelect.value) : null,
         keywords,
         searchDepth: Number(depthSelect.value) || 50,
         reportingDate: reportingDateValue,
+        unattended: true,
+        autoStart: true,
         autoUpdateSheet: Boolean(autoSheetChk.checked && directSheetConfig),
-        sheetMode: sheetModeSelect.value || "dry-run",
+        sheetMode: mode,
+        autoApproveSandboxUpdates: mode === "sandbox",
+        sandboxConfirmation: mode === "sandbox" ? { approved: true } : null,
       },
     });
     if (res?.session) renderSession(res.session);
     if (!res?.ok) setBanner("error", res?.error || "Could not start ranking check.");
-  });
-});
-
-searchKwBtn?.addEventListener("click", async () => {
-  await runAction("Opening search", async () => {
-    const res = await chrome.runtime.sendMessage({
-      type: MESSAGE_TYPES.ASSISTED_OPEN_KEYWORD_SEARCH,
-      payload: { userInitiated: true },
-    });
-    if (res?.session) renderSession(res.session);
-    if (!res?.ok && res?.error) setBanner("error", res.error);
-  });
-});
-
-inspectBtn.addEventListener("click", async () => {
-  await runAction("Inspecting page", async () => {
-    const res = await chrome.runtime.sendMessage({
-      type: MESSAGE_TYPES.ASSISTED_INSPECT_PAGE,
-      payload: { autoAdvance: true },
-    });
-    if (res?.session) renderSession(res.session);
-    if (!res?.ok && res?.error) setBanner("error", res.error);
-  });
-});
-
-nextBtn.addEventListener("click", async () => {
-  await runAction("Next keyword", async () => {
-    const res = await chrome.runtime.sendMessage({ type: MESSAGE_TYPES.ASSISTED_NEXT_KEYWORD });
-    if (res?.session) renderSession(res.session);
-    if (!res?.ok && res?.error) setBanner("error", res.error);
-  });
-});
-
-skipBtn.addEventListener("click", async () => {
-  await runAction("Skipping keyword", async () => {
-    const res = await chrome.runtime.sendMessage({ type: MESSAGE_TYPES.ASSISTED_SKIP_KEYWORD });
-    if (res?.session) renderSession(res.session);
-    if (!res?.ok && res?.error) setBanner("error", res.error);
   });
 });
 
@@ -528,7 +441,7 @@ resumeBtn.addEventListener("click", async () => {
   await runAction("Resuming", async () => {
     const res = await chrome.runtime.sendMessage({
       type: MESSAGE_TYPES.ASSISTED_RESUME,
-      payload: { confirmAccessRestored },
+      payload: { confirmAccessRestored, autoResume: true },
     });
     if (res?.session) renderSession(res.session);
     if (!res?.ok && res?.error) setBanner("error", res.error);
@@ -576,7 +489,7 @@ if (chrome.runtime?.onMessage) {
 
 document.addEventListener("DOMContentLoaded", async () => {
   const prefs = await loadPrefs();
-  const [connected] = await Promise.all([refreshAuthStatus(), refreshTabs()]);
+  const connected = await refreshAuthStatus();
   const statusRes = await chrome.runtime.sendMessage({ type: MESSAGE_TYPES.ASSISTED_GET_STATUS });
   if (statusRes?.session) renderSession(statusRes.session);
   if (prefs?.sheetUrl && connected && loadedKeywords.length === 0) {
