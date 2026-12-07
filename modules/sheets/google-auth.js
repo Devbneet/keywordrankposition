@@ -177,10 +177,28 @@ export function createGoogleAuthClient({
     let status = meta.status || AUTH_STATES.DISCONNECTED;
     if (!oauthConfig.configured) {
       status = AUTH_STATES.UNCONFIGURED;
+    } else if (!meta.status && identityApi?.getAuthToken) {
+      try {
+        const silentToken = await callIdentityGetAuthToken(identityApi, {
+          interactive: false,
+          scopes: [READONLY_SHEETS_SCOPE],
+        });
+        if (silentToken) {
+          status = AUTH_STATES.CONNECTED;
+          await saveMeta({
+            status: AUTH_STATES.CONNECTED,
+            lastConnectedAt: meta.lastConnectedAt || new Date().toISOString(),
+            lastError: null,
+          });
+        }
+      } catch {
+        // Ignore silent token probe errors; keep persisted status
+      }
     }
 
     return {
       ok: true,
+      connected: status === AUTH_STATES.CONNECTED,
       status,
       oauthConfigured: oauthConfig.configured,
       oauthError: oauthConfig.error || null,

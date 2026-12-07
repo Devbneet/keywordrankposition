@@ -49,8 +49,16 @@
         </div>
 
         <details id="sp-col-settings" class="sp-details">
-          <summary>Column, Keyword &amp; Sheet Update Settings</summary>
+          <summary>Advanced Settings (Tabs, Columns &amp; Sandbox)</summary>
           <div class="sp-details-body">
+            <label class="sp-mini-label" for="sp-tab-select">Google Search Tab (auto-detected)</label>
+            <div class="sp-input-row" style="margin-bottom: 8px;">
+              <select id="sp-tab-select">
+                <option value="">Auto-detect active Google tab...</option>
+              </select>
+              <button id="btn-sp-refresh-tabs" class="sp-btn sp-btn-outline sp-btn-sm" type="button" title="Refresh open Google tabs">Refresh</button>
+              <button id="btn-sp-attach-tab" class="sp-btn sp-btn-outline sp-btn-sm" type="button">Use Tab</button>
+            </div>
             <div class="sp-grid-3">
               <div>
                 <label class="sp-mini-label" for="sp-col-kw">Keyword Col</label>
@@ -119,20 +127,13 @@
           </div>
         </div>
         <div class="sp-location-note">
-          <span>Set your location using <strong>GS Location Changer</strong> before starting.</span>
+          <label class="sp-mini-label" for="sp-intended-location">Intended Location (GS Location Changer)</label>
+          <input id="sp-intended-location" type="text" placeholder="e.g. Denver, Colorado" />
+          <label class="sp-check" style="margin-top: 4px;">
+            <input id="sp-confirm-gs-loc" type="checkbox" />
+            Confirmed active in GS Location Changer
+          </label>
           <span id="sp-google-loc" class="sp-muted"></span>
-        </div>
-      </section>
-
-      <!-- Search Tab Selector -->
-      <section class="sp-section">
-        <label class="sp-label" for="sp-tab-select">Google Search Tab</label>
-        <div class="sp-input-row">
-          <select id="sp-tab-select">
-            <option value="">Select open Google Search tab...</option>
-          </select>
-          <button id="btn-sp-refresh-tabs" class="sp-btn sp-btn-outline sp-btn-sm" type="button" title="Refresh open Google Search tabs">Refresh</button>
-          <button id="btn-sp-attach-tab" class="sp-btn sp-btn-outline sp-btn-sm" type="button">Use Tab</button>
         </div>
       </section>
 
@@ -143,10 +144,13 @@
       <section class="sp-section">
         <button id="btn-sp-start" class="sp-btn sp-btn-green sp-btn-block" type="button">&#9654; Start Ranking Check</button>
 
-        <div class="sp-btn-grid-3" style="margin-top: 8px;">
-          <button id="btn-sp-inspect" class="sp-btn sp-btn-navy" type="button" disabled>Inspect Page</button>
-          <button id="btn-sp-next" class="sp-btn sp-btn-outline" type="button" disabled>Next Keyword</button>
-          <button id="btn-sp-skip" class="sp-btn sp-btn-outline" type="button" disabled>Skip</button>
+        <div id="sp-contextual-actions" class="hidden" style="margin-top: 8px;">
+          <button id="btn-sp-search-kw" class="sp-btn sp-btn-navy sp-btn-block" type="button">Search Current Keyword</button>
+          <div class="sp-btn-grid-3" style="margin-top: 6px;">
+            <button id="btn-sp-inspect" class="sp-btn sp-btn-outline" type="button" disabled>Inspect Page</button>
+            <button id="btn-sp-next" class="sp-btn sp-btn-outline" type="button" disabled>Next Keyword</button>
+            <button id="btn-sp-skip" class="sp-btn sp-btn-outline" type="button" disabled>Skip</button>
+          </div>
         </div>
 
         <div class="sp-btn-grid-3" style="margin-top: 8px;">

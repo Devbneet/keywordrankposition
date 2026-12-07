@@ -27,6 +27,8 @@ const registerSandboxBtn = document.getElementById("btn-sp-register-sandbox");
 
 const domainInput = document.getElementById("sp-domain");
 const depthSelect = document.getElementById("sp-depth");
+const intendedLocationInput = document.getElementById("sp-intended-location");
+const confirmGsLocChk = document.getElementById("sp-confirm-gs-loc");
 const googleLocEl = document.getElementById("sp-google-loc");
 
 const tabSelect = document.getElementById("sp-tab-select");
@@ -35,6 +37,8 @@ const attachTabBtn = document.getElementById("btn-sp-attach-tab");
 const bannerEl = document.getElementById("sp-banner");
 
 const startBtn = document.getElementById("btn-sp-start");
+const contextualActionsEl = document.getElementById("sp-contextual-actions");
+const searchKwBtn = document.getElementById("btn-sp-search-kw");
 const inspectBtn = document.getElementById("btn-sp-inspect");
 const nextBtn = document.getElementById("btn-sp-next");
 const skipBtn = document.getElementById("btn-sp-skip");
@@ -54,7 +58,9 @@ const recentCountEl = document.getElementById("sp-recent-count");
 const recentTbody = document.getElementById("sp-recent-tbody");
 
 let loadedSheetResult = null;
+let loadedWorksheets = [];
 let loadedKeywords = [];
+let reportingDateValue = new Date().toISOString().slice(0, 10);
 let activeSession = null;
 let inFlightOp = null;
 let writeAccessEnabled = false;
@@ -74,10 +80,22 @@ async function savePrefs() {
     sheetUrl: sheetUrlInput.value.trim(),
     worksheetId: worksheetSelect.value || "",
     worksheetName: worksheetSelect.options[worksheetSelect.selectedIndex]?.textContent || "",
+    worksheets: loadedWorksheets,
+    loadedKeywords,
+    loadedSheetResult: loadedSheetResult
+      ? {
+          spreadsheetId: loadedSheetResult.spreadsheetId,
+          worksheet: loadedSheetResult.worksheet || null,
+          preview: loadedSheetResult.preview ? { worksheetName: loadedSheetResult.preview.worksheetName, columnMap: loadedSheetResult.preview.columnMap } : null,
+        }
+      : null,
+    reportingDate: reportingDateValue,
     keywordColumn: colKwInput.value.trim().toUpperCase() || "C",
     serpColumn: colSerpInput.value.trim().toUpperCase() || "G",
     latestDateColumn: colDateInput.value.trim().toUpperCase() || "H",
     targetDomain: domainInput.value.trim(),
+    intendedLocation: intendedLocationInput?.value.trim() || "",
+    confirmGsLoc: Boolean(confirmGsLocChk?.checked),
     searchDepth: Number(depthSelect.value) || 50,
     subset: subsetSelect.value || "all",
     sheetMode: sheetModeSelect.value || "dry-run",
@@ -89,16 +107,36 @@ async function savePrefs() {
 async function loadPrefs() {
   const res = await chrome.storage.local.get(PREFS_STORAGE_KEY).catch(() => ({}));
   const p = res?.[PREFS_STORAGE_KEY];
-  if (!p) return;
+  if (!p) return null;
   if (p.sheetUrl) sheetUrlInput.value = p.sheetUrl;
   if (p.keywordColumn) colKwInput.value = p.keywordColumn;
   if (p.serpColumn) colSerpInput.value = p.serpColumn;
   if (p.latestDateColumn) colDateInput.value = p.latestDateColumn;
   if (p.targetDomain) domainInput.value = p.targetDomain;
+  if (p.intendedLocation && intendedLocationInput) intendedLocationInput.value = p.intendedLocation;
+  if (typeof p.confirmGsLoc === "boolean" && confirmGsLocChk) confirmGsLocChk.checked = p.confirmGsLoc;
   if (p.searchDepth) depthSelect.value = String(p.searchDepth);
+  if (p.reportingDate) reportingDateValue = p.reportingDate;
   if (p.subset) subsetSelect.value = p.subset;
   if (p.sheetMode) sheetModeSelect.value = p.sheetMode;
   if (typeof p.autoUpdateSheet === "boolean") autoSheetChk.checked = p.autoUpdateSheet;
+  if (Array.isArray(p.worksheets) && p.worksheets.length > 0) {
+    loadedWorksheets = p.worksheets;
+    worksheetSelect.replaceChildren();
+    for (const ws of loadedWorksheets) {
+      worksheetSelect.appendChild(new Option(ws.title, ws.sheetId));
+    }
+    if (p.worksheetId && [...worksheetSelect.options].some((o) => o.value === String(p.worksheetId))) {
+      worksheetSelect.value = String(p.worksheetId);
+    }
+  }
+  if (Array.isArray(p.loadedKeywords) && p.loadedKeywords.length > 0) {
+    loadedKeywords = p.loadedKeywords;
+    kwStatusEl.textContent = `${loadedKeywords.length} keywords loaded`;
+  }
+  if (p.loadedSheetResult) {
+    loadedSheetResult = p.loadedSheetResult;
+  }
   customKwWrap.classList.toggle("hidden", subsetSelect.value !== "custom");
   depthBadgeEl.textContent = `Depth: Top ${depthSelect.value}`;
   return p;
@@ -106,28 +144,29 @@ async function loadPrefs() {
 
 async function refreshAuthStatus() {
   const res = await chrome.runtime.sendMessage({ type: MESSAGE_TYPES.SHEETS_GET_AUTH_STATUS });
-  const connected = Boolean(res?.connected);
+  const connected = Boolean(res?.connected || res?.status === "Connected");
   writeAccessEnabled = Boolean(res?.writeAccessEnabled);
   authBadgeEl.textContent = connected ? "Connected" : "Not connected";
   authBadgeEl.className = `sp-pill ${connected ? "sp-pill-ok" : "sp-pill-neutral"}`;
   connectBtn.classList.toggle("hidden", connected);
   disconnectBtn.classList.toggle("hidden", !connected);
   enableWriteBtn.textContent = writeAccessEnabled ? "Disable Write Access" : "Enable Write Access";
+  return connected;
 }
 
 async function refreshTabs(selectedTabId = null) {
   const res = await chrome.runtime.sendMessage({ type: MESSAGE_TYPES.ASSISTED_LIST_TABS });
   const prev = selectedTabId ?? tabSelect.value;
-  tabSelect.replaceChildren(new Option("Select open Google Search tab...", ""));
+  tabSelect.replaceChildren(new Option("Auto-detect active Google tab...", ""));
   for (const t of res?.tabs || []) {
     const tid = t.id ?? t.tabId;
     tabSelect.appendChild(new Option(`Tab #${tid}: ${t.title || t.url}`, String(tid)));
   }
   if (prev && [...tabSelect.options].some((o) => o.value === String(prev))) {
     tabSelect.value = String(prev);
-  } else if ((res?.tabs || []).length === 1) {
-    const onlyId = res.tabs[0].id ?? res.tabs[0].tabId;
-    tabSelect.value = String(onlyId);
+  } else if ((res?.tabs || []).length > 0) {
+    const preferredId = res.tabs[0].id ?? res.tabs[0].tabId;
+    tabSelect.value = String(preferredId);
   }
 }
 
@@ -183,14 +222,16 @@ async function loadSpreadsheet(preferredWsId = "") {
   if (!wsRes?.ok) {
     return setBanner("error", wsRes?.error || "Failed loading Google Sheet.");
   }
+  loadedWorksheets = wsRes.worksheets || [];
   worksheetSelect.replaceChildren();
-  for (const ws of wsRes.worksheets || []) {
+  for (const ws of loadedWorksheets) {
     worksheetSelect.appendChild(new Option(ws.title, ws.sheetId));
   }
-  const targetId = preferredWsId || wsRes.urlGid || wsRes.worksheets?.[0]?.sheetId || "";
+  const targetId = preferredWsId || wsRes.urlGid || loadedWorksheets[0]?.sheetId || "";
   if (targetId && [...worksheetSelect.options].some((o) => o.value === String(targetId))) {
     worksheetSelect.value = String(targetId);
   }
+  await refreshAuthStatus();
   await loadSelectedWorksheet(worksheetSelect.value);
 }
 
@@ -219,6 +260,8 @@ function renderSession(session) {
     recentCountEl.textContent = "0";
     recentTbody.replaceChildren();
     startBtn.disabled = Boolean(inFlightOp);
+    contextualActionsEl?.classList.add("hidden");
+    if (searchKwBtn) searchKwBtn.disabled = true;
     inspectBtn.disabled = true;
     nextBtn.disabled = true;
     skipBtn.disabled = true;
@@ -235,18 +278,22 @@ function renderSession(session) {
   ).length;
   const pct = total > 0 ? Math.round((completed / total) * 100) : 0;
   const curTask = queue[session.currentIndex] || null;
+  const displayResult =
+    typeof session.currentPosition === "number"
+      ? { position: session.currentPosition, rankingUrl: session.currentRankingUrl, status: curTask?.status }
+      : session.lastCompletedTask || null;
 
   progressCountsEl.textContent = `${completed} / ${total} keywords`;
   progressPctEl.textContent = `${pct}%`;
   progressFillEl.style.width = `${pct}%`;
   curKwEl.textContent = curTask?.keyword || "-";
   curRankEl.textContent =
-    typeof session.currentPosition === "number"
-      ? `#${session.currentPosition}`
-      : curTask?.status === TASK_STATUSES.NOT_FOUND
+    typeof displayResult?.position === "number"
+      ? `#${displayResult.position}`
+      : displayResult?.status === TASK_STATUSES.NOT_FOUND
         ? "NA"
         : "-";
-  curUrlEl.textContent = session.currentRankingUrl || "-";
+  curUrlEl.textContent = displayResult?.rankingUrl || "-";
   sheetStatusEl.textContent = session.sheetUpdateStatus || "-";
   googleLocEl.textContent = session.googleDisplayedLocation
     ? `Google page location: ${session.googleDisplayedLocation}`
@@ -256,10 +303,15 @@ function renderSession(session) {
   const isFinished = st === "Completed" || st === "Stopped";
   const isPaused = st === "Paused" || st.includes("CAPTCHA") || st === "Recovery required";
   const isReadyNext = st === "Target website found" || st === "Keyword completed";
-  const isAwaiting = st === "Awaiting search / page inspection" || st === "Awaiting search tab selection";
+  const isAwaiting = st === "Awaiting search / page inspection" || st === "Awaiting search tab attachment";
   const busy = Boolean(inFlightOp);
 
   startBtn.disabled = busy || (!isFinished && st !== "Idle");
+  contextualActionsEl?.classList.toggle("hidden", isFinished || st === "Idle");
+  if (searchKwBtn) {
+    searchKwBtn.disabled = busy || !isAwaiting;
+    searchKwBtn.textContent = curTask?.keyword ? `Search: ${curTask.keyword}` : "Search Current Keyword";
+  }
   attachTabBtn.disabled = busy || isFinished;
   inspectBtn.disabled = busy || !isAwaiting || !session.tabId;
   nextBtn.disabled = busy || !isReadyNext;
@@ -331,6 +383,8 @@ depthSelect.addEventListener("change", () => {
   savePrefs();
 });
 domainInput.addEventListener("change", savePrefs);
+intendedLocationInput?.addEventListener("change", savePrefs);
+confirmGsLocChk?.addEventListener("change", savePrefs);
 sheetModeSelect.addEventListener("change", () => {
   savePrefs();
   renderSession(activeSession);
@@ -375,6 +429,12 @@ startBtn.addEventListener("click", async () => {
   if (keywords.length === 0) return setBanner("error", "Load keywords from Google Sheets or enter custom keywords first.");
   const targetDomain = domainInput.value.trim();
   if (!targetDomain) return setBanner("error", "Enter your target website domain first.");
+  const intendedLocation = intendedLocationInput?.value.trim() || "";
+  if (intendedLocation && confirmGsLocChk && !confirmGsLocChk.checked) {
+    const ok = window.confirm(`Confirm GS Location Changer is set to '${intendedLocation}' before starting?`);
+    if (!ok) return;
+    confirmGsLocChk.checked = true;
+  }
   await savePrefs();
 
   await runAction("Starting check", async () => {
@@ -395,10 +455,12 @@ startBtn.addEventListener("click", async () => {
       type: MESSAGE_TYPES.ASSISTED_START,
       payload: {
         targetDomain,
+        intendedLocation,
         directSheetConfig,
         tabId: tabSelect.value ? Number(tabSelect.value) : null,
         keywords,
         searchDepth: Number(depthSelect.value) || 50,
+        reportingDate: reportingDateValue,
         autoUpdateSheet: Boolean(autoSheetChk.checked && directSheetConfig),
         sheetMode: sheetModeSelect.value || "dry-run",
       },
@@ -408,9 +470,23 @@ startBtn.addEventListener("click", async () => {
   });
 });
 
+searchKwBtn?.addEventListener("click", async () => {
+  await runAction("Opening search", async () => {
+    const res = await chrome.runtime.sendMessage({
+      type: MESSAGE_TYPES.ASSISTED_OPEN_KEYWORD_SEARCH,
+      payload: { userInitiated: true },
+    });
+    if (res?.session) renderSession(res.session);
+    if (!res?.ok && res?.error) setBanner("error", res.error);
+  });
+});
+
 inspectBtn.addEventListener("click", async () => {
   await runAction("Inspecting page", async () => {
-    const res = await chrome.runtime.sendMessage({ type: MESSAGE_TYPES.ASSISTED_INSPECT_PAGE });
+    const res = await chrome.runtime.sendMessage({
+      type: MESSAGE_TYPES.ASSISTED_INSPECT_PAGE,
+      payload: { autoAdvance: true },
+    });
     if (res?.session) renderSession(res.session);
     if (!res?.ok && res?.error) setBanner("error", res.error);
   });
@@ -488,12 +564,20 @@ approveSheetBtn.addEventListener("click", async () => {
   });
 });
 
+if (chrome.runtime?.onMessage) {
+  chrome.runtime.onMessage.addListener((message) => {
+    if (message?.type === MESSAGE_TYPES.ASSISTED_SESSION_UPDATED && message.session) {
+      renderSession(message.session);
+    }
+  });
+}
+
 document.addEventListener("DOMContentLoaded", async () => {
   const prefs = await loadPrefs();
-  await Promise.all([refreshAuthStatus(), refreshTabs()]);
+  const [connected] = await Promise.all([refreshAuthStatus(), refreshTabs()]);
   const statusRes = await chrome.runtime.sendMessage({ type: MESSAGE_TYPES.ASSISTED_GET_STATUS });
   if (statusRes?.session) renderSession(statusRes.session);
-  if (prefs?.sheetUrl && authBadgeEl.textContent === "Connected") {
+  if (prefs?.sheetUrl && connected && loadedKeywords.length === 0) {
     await loadSpreadsheet(prefs.worksheetId || "");
   }
 });

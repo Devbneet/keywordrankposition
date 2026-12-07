@@ -83,6 +83,14 @@ export function calculateOrganicRanking({
     }
 
     const pageItems = page.results || [];
+    if (pageItems.length === 0 && !page.confirmedEmpty) {
+      hasIncompletePage = true;
+      if (!lastError) {
+        lastError =
+          page.incompleteReason ||
+          `Extracted 0 organic results on page ${page.pageNumber || "?"} without confirmed empty SERP.`;
+      }
+    }
     extractedResultsCount += pageItems.length;
     let newUniqueOnPage = 0;
     for (const item of pageItems) {

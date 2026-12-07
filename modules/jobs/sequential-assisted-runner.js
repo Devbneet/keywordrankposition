@@ -48,13 +48,70 @@ function normalizeSearchQueryText(q) {
     .replace(/\s+/g, " ");
 }
 
+const SUPPORTED_GOOGLE_HOST_REGEX = /^(?:www\.)?google\.(?:com|com\.au|co\.uk|ca|co\.in|co\.nz)$/i;
+
+function isSupportedGoogleHost(hostname) {
+  return SUPPORTED_GOOGLE_HOST_REGEX.test(String(hostname || "").trim());
+}
+
+function classifyGoogleTabUrl(rawUrl) {
+  if (!rawUrl) return { eligible: false, kind: "none" };
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+      return { eligible: false, kind: "unsupported_protocol" };
+    }
+    if (!isSupportedGoogleHost(parsed.hostname)) {
+      return { eligible: false, kind: "unrelated" };
+    }
+    const path = parsed.pathname.toLowerCase();
+    if (path.startsWith("/search")) {
+      return { eligible: true, kind: "search", parsed };
+    }
+    if (path === "/" || path === "/webhp" || path === "/webhp/") {
+      return { eligible: true, kind: "homepage", parsed };
+    }
+    if (path.startsWith("/sorry")) {
+      return { eligible: true, kind: "sorry", parsed };
+    }
+    return { eligible: false, kind: "other_google_service" };
+  } catch {
+    return { eligible: false, kind: "invalid_url" };
+  }
+}
+
+function extractStartOffsetFromUrl(rawUrl) {
+  if (!rawUrl) return null;
+  try {
+    const u = new URL(rawUrl, "https://www.google.com");
+    const raw = u.searchParams.get("start");
+    if (raw === null || raw === "") return 0;
+    const num = Number(raw);
+    return Number.isFinite(num) && num >= 0 ? num : null;
+  } catch {
+    return null;
+  }
+}
+
+function parseIntendedLocationText(intendedLocation) {
+  const raw = String(intendedLocation || "").trim();
+  if (!raw) return { expectedLocation: "Managed by GS Location Changer", targetCity: "", targetState: "", country: "" };
+  const parts = raw.split(",").map((p) => p.trim()).filter(Boolean);
+  return {
+    expectedLocation: raw,
+    targetCity: parts[0] || "",
+    targetState: parts[1] || "",
+    country: parts[2] || "",
+  };
+}
+
 function validateGoogleSearchPageIdentity({
   pageUrl,
   expectedGoogleDomain,
   expectedKeyword,
   expectedPageNumber,
   seenStartOffsets = [],
-  accumulatedOrganicCount = 0,
+  expectedNextStartOffset = null,
 }) {
   if (!pageUrl) {
     return { ok: false, error: "Missing page URL on inspected tab." };
@@ -102,17 +159,41 @@ function validateGoogleSearchPageIdentity({
       error: `Skipped first search page: expected page 1 (start=0), but tab is at start=${startOffset}.`,
     };
   }
-  if (Number.isFinite(startOffset) && expectedPageNumber > 1 && startOffset > accumulatedOrganicCount) {
-    return {
-      ok: false,
-      error: `Skipped search page: expected Page ${expectedPageNumber} (around start=${accumulatedOrganicCount}), but tab is at start=${startOffset}.`,
-    };
-  }
   if (Number.isFinite(startOffset) && seenStartOffsets.includes(startOffset)) {
     return {
       ok: false,
       error: `Duplicate page inspection detected (start=${startOffset} was already inspected for this keyword).`,
     };
+  }
+  if (Number.isFinite(startOffset) && expectedPageNumber > 1) {
+    if (expectedNextStartOffset !== null && expectedNextStartOffset !== undefined && Number.isFinite(expectedNextStartOffset)) {
+      if (startOffset > expectedNextStartOffset) {
+        return {
+          ok: false,
+          error: `Skipped search page: expected Page ${expectedPageNumber} (start=${expectedNextStartOffset}), but tab is at start=${startOffset}.`,
+        };
+      }
+      if (startOffset < expectedNextStartOffset) {
+        return {
+          ok: false,
+          error: `Out-of-order search page: expected Page ${expectedPageNumber} (start=${expectedNextStartOffset}), but tab is at start=${startOffset}.`,
+        };
+      }
+    } else {
+      const maxSeen = seenStartOffsets.length > 0 ? Math.max(...seenStartOffsets) : 0;
+      if (startOffset <= maxSeen) {
+        return {
+          ok: false,
+          error: `Out-of-order search page: expected next page after start=${maxSeen}, but tab is at start=${startOffset}.`,
+        };
+      }
+      if (startOffset > maxSeen + 20) {
+        return {
+          ok: false,
+          error: `Skipped search page: tab jumped from start=${maxSeen} to start=${startOffset}.`,
+        };
+      }
+    }
   }
 
   return { ok: true, startOffset: Number.isFinite(startOffset) ? startOffset : 0 };
@@ -366,15 +447,21 @@ export function createSequentialAssistedRunner({
     }
     const allTabs = await chromeApi.tabs.query({});
     const eligible = (allTabs || [])
-      .filter((t) => {
-        try {
-          const u = new URL(t.url || "");
-          return (u.protocol === "https:" || u.protocol === "http:") && u.hostname.includes("google.") && u.pathname.startsWith("/search");
-        } catch {
-          return false;
-        }
+      .map((t) => ({ tab: t, info: classifyGoogleTabUrl(t.url || "") }))
+      .filter((entry) => entry.info.eligible)
+      .sort((a, b) => {
+        const aScore = (a.tab.active ? 4 : 0) + (a.info.kind === "search" ? 2 : 0);
+        const bScore = (b.tab.active ? 4 : 0) + (b.info.kind === "search" ? 2 : 0);
+        if (bScore !== aScore) return bScore - aScore;
+        return (b.tab.id || 0) - (a.tab.id || 0);
       })
-      .map((t) => ({ id: t.id, title: t.title || t.url, url: t.url, active: Boolean(t.active) }));
+      .map(({ tab: t, info }) => ({
+        id: t.id,
+        title: t.title || t.url,
+        url: t.url,
+        active: Boolean(t.active),
+        kind: info.kind,
+      }));
     return { ok: true, tabs: eligible };
   }
 
@@ -396,8 +483,9 @@ export function createSequentialAssistedRunner({
         return { ok: false, error: `Selected tab #${numericTabId} no longer exists.` };
       }
       await assertOperationStillValid(op, session.sessionId);
-      if (!tab?.url || !/google\.[^/]+\/search/i.test(tab.url)) {
-        return { ok: false, error: "Selected tab is not a Google Search results page (/search)." };
+      const tabInfo = classifyGoogleTabUrl(tab?.url || "");
+      if (!tabInfo.eligible) {
+        return { ok: false, error: "Selected tab is not a supported Google homepage or Google Search page." };
       }
 
       session.tabId = numericTabId;
@@ -410,7 +498,7 @@ export function createSequentialAssistedRunner({
       }
       session.status = ASSISTED_STATES.AWAITING_USER_SEARCH;
       session.lastError = null;
-      session.manualInstruction = `Selected Tab #${numericTabId}. Search '${session.queue[session.currentIndex]?.keyword || ""}' with GS Location Changer active, then click 'Inspect Current Page'.`;
+      session.manualInstruction = `Selected Tab #${numericTabId}. Click 'Search Current Keyword' or search '${session.queue[session.currentIndex]?.keyword || ""}' with GS Location Changer active.`;
       session.updatedAt = new Date().toISOString();
       await saveSession(session);
       return { ok: true, session };
@@ -421,6 +509,8 @@ export function createSequentialAssistedRunner({
     clientId = null,
     locationId = null,
     targetDomain = null,
+    intendedLocation = "",
+    authorizedAutoSearch = false,
     directSheetConfig = null,
     tabId = null,
     keywords = [],
@@ -503,11 +593,17 @@ export function createSequentialAssistedRunner({
       if (tabId !== null && tabId !== undefined && Number.isInteger(Number(tabId))) {
         try {
           const candidate = await withTimeout(chromeApi.tabs.get(Number(tabId)), 4000, "Tab lookup");
-          if (candidate?.url && /google\.[^/]+\/search/i.test(candidate.url)) {
+          if (classifyGoogleTabUrl(candidate?.url || "").eligible) {
             selectedTab = candidate;
           }
         } catch {
           selectedTab = null;
+        }
+      }
+      if (!selectedTab) {
+        const listed = await listEligibleSearchTabs().catch(() => ({ tabs: [] }));
+        if (listed.tabs?.length > 0) {
+          selectedTab = listed.tabs[0];
         }
       }
 
@@ -517,20 +613,22 @@ export function createSequentialAssistedRunner({
       const resolvedClientId = isDirectMode ? "__direct_session__" : client.clientId;
       const sessionId = `assist_${resolvedClientId}_${Date.now()}`;
       const resolvedReportingDate = reportingDate || new Date().toISOString().slice(0, 10);
-      const targetState = location ? (location.stateRegion || location.targetState || location.state || "") : "";
+      const parsedIntended = parseIntendedLocationText(intendedLocation);
+      const targetState = location ? (location.stateRegion || location.targetState || location.state || "") : parsedIntended.targetState;
       const expectedLocation = location
         ? [location.locationName || location.targetCity, targetState, location.country].filter(Boolean).join(", ")
-        : "Managed by GS Location Changer";
+        : parsedIntended.expectedLocation;
 
       const session = {
         sessionId,
         clientId: resolvedClientId,
         clientName: isDirectMode ? "Direct Session" : client.clientName,
         isDirectMode,
+        authorizedAutoSearch: Boolean(authorizedAutoSearch),
         directSheetConfig: isDirectMode ? activeSheetConfig : null,
         targetDomain: cleanDomain,
         locationId: location ? location.locationId : null,
-        locationName: location ? location.locationName : "GS Location Changer",
+        locationName: location ? location.locationName : (intendedLocation ? expectedLocation : "GS Location Changer"),
         expectedLocation,
         locationMode: "external_gs_location_changer",
         locationConfig: location
@@ -546,10 +644,10 @@ export function createSequentialAssistedRunner({
               accuracy: Number(location.accuracy) || 20,
             }
           : {
-              locationName: "GS Location Changer",
-              targetCity: "",
-              targetState: "",
-              country: "",
+              locationName: expectedLocation,
+              targetCity: parsedIntended.targetCity,
+              targetState: parsedIntended.targetState,
+              country: parsedIntended.country,
               language: "en-US",
               googleDomain: "google.com",
             },
@@ -571,15 +669,18 @@ export function createSequentialAssistedRunner({
         currentPageNumber: 1,
         accumulatedPages: [],
         seenStartOffsets: [],
+        expectedNextStartOffset: null,
+        nextPageUrl: null,
         checkedResults: 0,
         currentPosition: null,
         currentRankingUrl: null,
+        lastCompletedTask: null,
         locationStatusLabel: `Expected: ${expectedLocation} · External (GS Location Changer)`,
         sheetUpdateStatus: autoUpdateSheet ? "Preview will be prepared on completion" : "Disabled",
         lastError: null,
         manualInstruction: selectedTab
-          ? `Search '${queue[0].keyword}' in Tab #${selectedTab.id} with GS Location Changer configured, then click 'Inspect Current Page'.`
-          : `Select an open Google Search tab in the dropdown and click 'Attach Selected Tab' (set location externally in GS Location Changer).`,
+          ? `Click 'Search Current Keyword' to search '${queue[0].keyword}' in Tab #${selectedTab.id} with GS Location Changer active.`
+          : `Click 'Search Current Keyword' to open Google Search for '${queue[0].keyword}', or select an open Google tab.`,
         queue,
         createdAt: new Date().toISOString(),
         updatedAt: new Date().toISOString(),
@@ -843,7 +944,7 @@ export function createSequentialAssistedRunner({
         expectedKeyword: currentTask.keyword,
         expectedPageNumber: session.currentPageNumber,
         seenStartOffsets: session.seenStartOffsets || [],
-        accumulatedOrganicCount: session.checkedResults || 0,
+        expectedNextStartOffset: session.expectedNextStartOffset ?? null,
       });
       if (!pageIdCheck.ok) {
         session.lastDiagnostics = buildSearchDiagnostics({
@@ -911,22 +1012,27 @@ export function createSequentialAssistedRunner({
       const googleFooter = inspectGoogleSearchHtml({
         html: pageHtml,
         pageUrl,
-        targetCity: session.locationConfig.targetCity || session.locationConfig.locationName,
+        targetCity: session.locationConfig.targetCity || (session.isDirectMode ? "" : session.locationConfig.locationName),
         targetState: session.locationConfig.targetState || "",
         targetCountry: session.locationConfig.country,
       });
+      const hasExpectedLocation = Boolean(session.locationConfig?.targetCity || session.locationConfig?.country);
       session.googleDisplayedLocation = googleFooter.detectedLocation || "Unavailable on page";
       session.googleLocationSource = googleFooter.locationSource || "External (GS Location Changer)";
       const effectiveGoogleStatus = session.isDirectMode
-        ? (googleFooter.detectedLocation ? "External (GS Location Changer)" : GOOGLE_LOCATION_STATUSES.UNAVAILABLE)
+        ? (hasExpectedLocation && googleFooter.status === GOOGLE_LOCATION_STATUSES.MISMATCH
+            ? GOOGLE_LOCATION_STATUSES.MISMATCH
+            : googleFooter.detectedLocation
+              ? "External (GS Location Changer)"
+              : GOOGLE_LOCATION_STATUSES.UNAVAILABLE)
         : googleFooter.status;
       session.googleLocationStatus = effectiveGoogleStatus;
       session.lastVerifiedAt = new Date().toISOString();
 
-      if (!session.isDirectMode && googleFooter.status === GOOGLE_LOCATION_STATUSES.MISMATCH) {
+      if ((!session.isDirectMode || hasExpectedLocation) && googleFooter.status === GOOGLE_LOCATION_STATUSES.MISMATCH) {
         session.status = ASSISTED_STATES.PAUSED;
         session.restrictionStatus = RESTRICTION_STATES.VERIFICATION_REQUIRED;
-        session.lastError = `[Stage: google_location] ${googleFooter.error || `Displayed Google location '${googleFooter.detectedLocation}' conflicts with expected '${session.expectedLocation}'. Update GS Location Changer and refresh the tab.`}`;
+        session.lastError = `[Stage: google_location] ${googleFooter.error || `Displayed Google location '${googleFooter.detectedLocation}' conflicts with intended location '${session.expectedLocation}'. Update GS Location Changer and reload the search page.`}`;
         session.locationStatusLabel = `Conflict: ${googleFooter.detectedLocation} vs ${session.expectedLocation}`;
         session.lastDiagnostics = buildSearchDiagnostics({
           tabId: session.tabId,
@@ -939,7 +1045,21 @@ export function createSequentialAssistedRunner({
           failedStage: "google_location",
         });
         await saveSession(session);
-        return { ok: false, failedStage: "google_location", diagnostics: session.lastDiagnostics, error: session.lastError, session };
+        return { ok: false, failedStage: "google_location", locationConflict: true, diagnostics: session.lastDiagnostics, error: session.lastError, session };
+      }
+
+      if (!parsed.ok || parsed.parsingError) {
+        session.lastError = `[Stage: serp_parse] ${parsed.parsingError || "Failed parsing search results."}`;
+        session.manualInstruction = "Search page parsing failed. Reload the Google Search tab and click 'Inspect Page'.";
+        await saveSession(session);
+        return { ok: false, failedStage: "serp_parse", error: session.lastError, session };
+      }
+
+      if (parsed.results.length === 0 && !parsed.confirmedEmpty) {
+        session.lastError = `[Stage: serp_parse] Extracted 0 organic results from Google Search page (not a confirmed empty SERP). Ensure results finished loading before advancing.`;
+        session.manualInstruction = "0 organic results were extracted on this page. Wait for Google results to finish loading, then click 'Inspect Page' (or 'Skip' if no organic results exist).";
+        await saveSession(session);
+        return { ok: false, failedStage: "serp_parse", zeroResults: true, error: session.lastError, session };
       }
 
       session.restrictionStatus = RESTRICTION_STATES.NORMAL;
@@ -949,6 +1069,8 @@ export function createSequentialAssistedRunner({
         : `Expected: ${session.expectedLocation} | Google footer unavailable (GS Location Changer)`;
 
       session.seenStartOffsets = [...(session.seenStartOffsets || []), pageIdCheck.startOffset];
+      session.nextPageUrl = parsed.nextPageUrl || null;
+      session.expectedNextStartOffset = parsed.nextPageUrl ? extractStartOffsetFromUrl(parsed.nextPageUrl) : null;
       const pageEntry = { ...parsed, pageNumber: session.currentPageNumber, pageUrl };
       session.accumulatedPages.push(pageEntry);
 
@@ -1032,22 +1154,50 @@ export function createSequentialAssistedRunner({
         session.sheetUpdateStatus = sheetRes.status;
         session.currentPosition = currentTask.position;
         session.currentRankingUrl = currentTask.rankingUrl;
-        session.status = isRanked ? ASSISTED_STATES.TARGET_FOUND : ASSISTED_STATES.KEYWORD_COMPLETED;
+        session.lastCompletedTask = {
+          keyword: currentTask.keyword,
+          status: currentTask.status,
+          position: currentTask.position,
+          rankingUrl: currentTask.rankingUrl,
+          sheetUpdateStatus: currentTask.sheetUpdateStatus,
+        };
         session.lastError = null;
-        session.manualInstruction = isRanked
-          ? `Target found at organic position #${currentTask.position}. Review preview or click 'Next Keyword'.`
-          : `Confirmed Not Found within ${calc.checkedResults} verified results. Click 'Next Keyword' to proceed.`;
+
+        const shouldAutoAdvance = Boolean(payload?.autoAdvance);
+        if (shouldAutoAdvance) {
+          const nextIdx = session.currentIndex + 1;
+          if (nextIdx >= session.queue.length) {
+            session.status = ASSISTED_STATES.COMPLETED;
+            session.manualInstruction = `Completed all ${session.queue.length} keywords. Last result: '${currentTask.keyword}' (${isRanked ? `#${currentTask.position}` : "NA"}).`;
+            releaseSearchLock();
+          } else {
+            session.currentIndex = nextIdx;
+            session.currentPageNumber = 1;
+            session.accumulatedPages = [];
+            session.seenStartOffsets = [];
+            session.expectedNextStartOffset = null;
+            session.nextPageUrl = null;
+            session.checkedResults = 0;
+            session.status = ASSISTED_STATES.AWAITING_USER_SEARCH;
+            session.manualInstruction = `Recorded '${currentTask.keyword}' (${isRanked ? `#${currentTask.position}` : "NA"}). Click 'Search Current Keyword' for '${session.queue[nextIdx].keyword}'.`;
+          }
+        } else {
+          session.status = isRanked ? ASSISTED_STATES.TARGET_FOUND : ASSISTED_STATES.KEYWORD_COMPLETED;
+          session.manualInstruction = isRanked
+            ? `Target found at organic position #${currentTask.position}. Review preview or click 'Next Keyword'.`
+            : `Confirmed Not Found within ${calc.checkedResults} verified results. Click 'Next Keyword' to proceed.`;
+        }
         session.updatedAt = new Date().toISOString();
         await saveSession(session);
-        return { ok: true, keywordFinished: true, result: currentTask, session };
+        return { ok: true, keywordFinished: true, autoAdvanced: shouldAutoAdvance, result: currentTask, session };
       }
 
       session.currentPageNumber += 1;
       session.status = ASSISTED_STATES.AWAITING_USER_SEARCH;
       session.lastError = null;
       session.manualInstruction = parsed.nextPageUrl
-        ? `Checked ${calc.checkedResults}/${session.searchDepth} organic results. Navigate to page ${session.currentPageNumber} in Tab #${session.tabId}, then click 'Inspect Current Page'.`
-        : `Checked ${calc.checkedResults}/${session.searchDepth} organic results (no Next button detected). Scroll/navigate or click 'Skip Keyword' if incomplete.`;
+        ? `Checked ${calc.checkedResults}/${session.searchDepth} organic results. Click 'Next' on Google (Page ${session.currentPageNumber}) in Tab #${session.tabId}.`
+        : `Checked ${calc.checkedResults}/${session.searchDepth} organic results (no Next button detected). Scroll/navigate or click 'Skip' if incomplete.`;
       session.updatedAt = new Date().toISOString();
       await saveSession(session);
       return { ok: true, keywordFinished: false, session };
@@ -1107,6 +1257,8 @@ export function createSequentialAssistedRunner({
       session.currentPageNumber = 1;
       session.accumulatedPages = [];
       session.seenStartOffsets = [];
+      session.expectedNextStartOffset = null;
+      session.nextPageUrl = null;
       session.checkedResults = 0;
       session.currentPosition = null;
       session.currentRankingUrl = null;
@@ -1215,10 +1367,143 @@ export function createSequentialAssistedRunner({
     return { ok: true, cancelledInFlight, session };
   }
 
+  async function openKeywordSearch({ userInitiated = true } = {}) {
+    return withActionLock("openKeywordSearch", async (op) => {
+      const session = await loadSession();
+      if (!session) {
+        return { ok: false, error: "Start a ranking check before searching a keyword." };
+      }
+      op.sessionId = session.sessionId;
+      if (
+        session.status === ASSISTED_STATES.PAUSED ||
+        session.status === ASSISTED_STATES.CAPTCHA_PAUSED ||
+        session.status === ASSISTED_STATES.RECOVERY_REQUIRED ||
+        session.status === ASSISTED_STATES.COMPLETED ||
+        session.status === ASSISTED_STATES.STOPPED
+      ) {
+        return { ok: false, error: `Session is '${session.status}'. Resume or start a new check first.`, session };
+      }
+      if (!userInitiated && session.authorizedAutoSearch !== true) {
+        return {
+          ok: false,
+          authorizationRequired: true,
+          error: "Automatic search navigation requires explicit search-provider authorization. Click 'Search Current Keyword' instead.",
+          session,
+        };
+      }
+      const currentTask = session.queue[session.currentIndex];
+      if (!currentTask) {
+        return { ok: false, error: "No remaining keywords in queue.", session };
+      }
+
+      const cleanDomain = String(session.locationConfig?.googleDomain || "google.com").replace(/^www\./, "");
+      const searchUrl = `https://www.${cleanDomain}/search?q=${encodeURIComponent(currentTask.keyword)}`;
+
+      let targetTab = null;
+      if (session.tabId !== null && session.tabId !== undefined && chromeApi?.tabs?.get) {
+        try {
+          const existing = await withTimeout(chromeApi.tabs.get(session.tabId), 4000, "Tab lookup");
+          if (classifyGoogleTabUrl(existing?.url || "").eligible) {
+            targetTab = existing;
+          }
+        } catch {
+          targetTab = null;
+        }
+      }
+      if (!targetTab) {
+        const listed = await listEligibleSearchTabs().catch(() => ({ tabs: [] }));
+        if (listed.tabs?.length > 0) {
+          targetTab = listed.tabs[0];
+        }
+      }
+
+      if (targetTab && chromeApi?.tabs?.update) {
+        const updated = await withTimeout(
+          chromeApi.tabs.update(targetTab.id, { url: searchUrl, active: true }),
+          5000,
+          "Tab search navigation"
+        );
+        session.tabId = updated?.id ?? targetTab.id;
+        session.tabUrl = updated?.url || searchUrl;
+      } else if (chromeApi?.tabs?.create) {
+        const created = await withTimeout(
+          chromeApi.tabs.create({ url: searchUrl, active: true }),
+          5000,
+          "Tab create"
+        );
+        session.tabId = created?.id ?? null;
+        session.tabUrl = created?.url || searchUrl;
+      } else {
+        return { ok: false, error: "Chrome tabs API unavailable to open Google Search." };
+      }
+
+      session.status = ASSISTED_STATES.AWAITING_USER_SEARCH;
+      session.lastError = null;
+      session.manualInstruction = `Searching '${currentTask.keyword}' in Tab #${session.tabId}... Results will be inspected automatically when loaded.`;
+      session.updatedAt = new Date().toISOString();
+      await saveSession(session);
+      return { ok: true, searchUrl, session };
+    }, { timeoutMs: 15000 });
+  }
+
+  async function handleTabNavigationComplete({ tabId, url } = {}) {
+    const session = await loadSession().catch(() => null);
+    if (!session || session.tabId !== tabId || session.status !== ASSISTED_STATES.AWAITING_USER_SEARCH) {
+      return { ok: true, ignored: true };
+    }
+    const info = classifyGoogleTabUrl(url || "");
+    if (!info.eligible) {
+      session.status = ASSISTED_STATES.PAUSED;
+      session.lastError = `Tracked Google tab navigated to an unrelated page (${url || "unknown"}). Return to Google Search or select a Google tab and click Resume.`;
+      session.tabUrl = url || session.tabUrl;
+      session.updatedAt = new Date().toISOString();
+      await saveSession(session);
+      return { ok: false, navigatedAway: true, session };
+    }
+    session.tabUrl = url || session.tabUrl;
+    if (info.kind === "homepage") {
+      await saveSession(session);
+      return { ok: true, ignored: true, session };
+    }
+    const currentTask = session.queue[session.currentIndex];
+    if (!currentTask) {
+      return { ok: true, ignored: true };
+    }
+    if (info.kind === "search") {
+      const urlQ = normalizeSearchQueryText(info.parsed?.searchParams.get("q"));
+      const targetQ = normalizeSearchQueryText(currentTask.keyword);
+      if (urlQ && urlQ !== targetQ) {
+        session.manualInstruction = `Tab #${tabId} is showing '${urlQ}'. Click 'Search Current Keyword' to search '${currentTask.keyword}'.`;
+        await saveSession(session);
+        return { ok: true, queryMismatch: true, session };
+      }
+    }
+    return inspectCurrentTabPage({ autoAdvance: true });
+  }
+
+  async function handleTabRemoved({ tabId } = {}) {
+    const session = await loadSession().catch(() => null);
+    if (!session || session.tabId !== tabId) {
+      return { ok: true, ignored: true };
+    }
+    session.tabId = null;
+    session.tabUrl = null;
+    if (session.status === ASSISTED_STATES.AWAITING_USER_SEARCH) {
+      session.status = ASSISTED_STATES.PAUSED;
+      session.lastError = `Tracked Google Search tab #${tabId} was closed. Click Resume or select/open a Google tab.`;
+    }
+    session.updatedAt = new Date().toISOString();
+    await saveSession(session);
+    return { ok: true, tabClosed: true, session };
+  }
+
   return {
     getStatus,
     listEligibleSearchTabs,
     attachSearchTab,
+    openKeywordSearch,
+    handleTabNavigationComplete,
+    handleTabRemoved,
     startSession,
     inspectCurrentTabPage,
     skipKeyword,

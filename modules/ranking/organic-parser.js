@@ -371,7 +371,7 @@ export function parseGoogleSerpHtml({ html, pageUrl = "https://www.google.com/se
       currentAnchor = {
         href: attrs.href,
         titleParts: [],
-        hadH3: false,
+        hadH3: h3Depth > 0,
       };
     } else if (tagName === "h3") {
       h3Depth += 1;

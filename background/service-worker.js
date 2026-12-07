@@ -33,7 +33,11 @@ function getOrCreateServices(chromeApi = globalThis.chrome, { fetchImpl = global
   const historyStorage = createHistoryStorage({ storageClient: storage });
   const activityLogger = createActivityLogger({ storageClient: storage });
 
-  const googleAuthClient = createGoogleAuthClient({ chromeApi, storageClient: storage });
+  const googleAuthClient = createGoogleAuthClient({
+    identityApi: chromeApi?.identity,
+    runtimeApi: chromeApi?.runtime,
+    storageClient: storage,
+  });
   const sheetsApiClient = createSheetsApiClient({ authClient: googleAuthClient, fetchImpl });
   const sheetReader = createSheetReader({ sheetsApiClient, clientStorage });
   const sheetBackupManager = createSheetBackupManager({ sheetsApiClient, storageClient: storage });
@@ -134,6 +138,9 @@ export async function handleRuntimeMessage(message, _sender, chromeApi = globalT
     case MESSAGE_TYPES.ASSISTED_ATTACH_TAB:
       return sequentialAssistedRunner.attachSearchTab(message.payload || {});
 
+    case MESSAGE_TYPES.ASSISTED_OPEN_KEYWORD_SEARCH:
+      return sequentialAssistedRunner.openKeywordSearch(message.payload || { userInitiated: true });
+
     case MESSAGE_TYPES.ASSISTED_INSPECT_PAGE: {
       const p = message.payload || {};
       if (
@@ -143,7 +150,7 @@ export async function handleRuntimeMessage(message, _sender, chromeApi = globalT
       ) {
         return { ok: false, error: "Fixture/manual HTML overrides are not permitted in runtime assisted inspection." };
       }
-      return sequentialAssistedRunner.inspectCurrentTabPage();
+      return sequentialAssistedRunner.inspectCurrentTabPage({ autoAdvance: Boolean(p.autoAdvance) });
     }
 
     case MESSAGE_TYPES.ASSISTED_NEXT_KEYWORD:
@@ -361,6 +368,35 @@ if (typeof chrome !== "undefined" && chrome.runtime) {
       console.error("Failed to initialize extension metadata:", error);
     }
   });
+
+  if (chrome.tabs?.onUpdated) {
+    chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
+      if (changeInfo?.status !== "complete") return;
+      const { sequentialAssistedRunner } = getOrCreateServices(chrome);
+      sequentialAssistedRunner
+        .handleTabNavigationComplete({ tabId, url: tab?.url || changeInfo?.url || "" })
+        .then((res) => {
+          if (res?.session && !res?.ignored && chrome.runtime?.sendMessage) {
+            chrome.runtime.sendMessage({ type: MESSAGE_TYPES.ASSISTED_SESSION_UPDATED, session: res.session }).catch(() => {});
+          }
+        })
+        .catch(() => {});
+    });
+  }
+
+  if (chrome.tabs?.onRemoved) {
+    chrome.tabs.onRemoved.addListener((tabId) => {
+      const { sequentialAssistedRunner } = getOrCreateServices(chrome);
+      sequentialAssistedRunner
+        .handleTabRemoved({ tabId })
+        .then((res) => {
+          if (res?.session && !res?.ignored && chrome.runtime?.sendMessage) {
+            chrome.runtime.sendMessage({ type: MESSAGE_TYPES.ASSISTED_SESSION_UPDATED, session: res.session }).catch(() => {});
+          }
+        })
+        .catch(() => {});
+    });
+  }
 
   chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     handleRuntimeMessage(message, sender, chrome)
