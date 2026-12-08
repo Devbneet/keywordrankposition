@@ -49,12 +49,41 @@ export function isTargetDomainMatch({ resultUrl, targetDomain }) {
   return resultHost === target || resultHost.endsWith(`.${target}`);
 }
 
+const TRACKING_PARAMS = new Set([
+  "utm_source",
+  "utm_medium",
+  "utm_campaign",
+  "utm_term",
+  "utm_content",
+  "gclid",
+  "fbclid",
+  "msclkid",
+  "ref",
+  "source",
+  "ved",
+  "usg",
+  "ei",
+  "sa",
+  "sqi",
+  "dpr",
+]);
+
 export function normalizeUrlForDedupe(url) {
   try {
     const parsed = new URL(String(url || "").trim());
-    const host = parsed.hostname.toLowerCase().replace(/^www\./, "");
+    let host = parsed.hostname.toLowerCase().replace(/^www\./, "");
+    if (parsed.port) host += `:${parsed.port}`;
     const path = parsed.pathname === "/" ? "/" : parsed.pathname.replace(/\/+$/, "");
-    return `${parsed.protocol}//${host}${path}${parsed.search}`;
+    const retained = [];
+    for (const [k, v] of parsed.searchParams.entries()) {
+      const lower = k.toLowerCase();
+      if (!TRACKING_PARAMS.has(lower) && !lower.startsWith("utm_")) {
+        retained.push([k, v]);
+      }
+    }
+    retained.sort((a, b) => a[0].localeCompare(b[0]));
+    const qs = retained.length > 0 ? `?${new URLSearchParams(retained).toString()}` : "";
+    return `${parsed.protocol}//${host}${path}${qs}`;
   } catch {
     return String(url || "").trim();
   }

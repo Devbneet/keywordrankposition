@@ -92,14 +92,21 @@ export function calculateOrganicRanking({
       }
     }
     extractedResultsCount += pageItems.length;
+    const inPageUrls = new Set();
+    let repeatedFromPreviousPage = 0;
     let newUniqueOnPage = 0;
     for (const item of pageItems) {
       const dedupeKey = normalizeUrlForDedupe(item.url);
-      if (seenUrls.has(dedupeKey)) {
+      if (inPageUrls.has(dedupeKey)) {
         continue;
       }
-      seenUrls.add(dedupeKey);
-      newUniqueOnPage += 1;
+      inPageUrls.add(dedupeKey);
+      if (seenUrls.has(dedupeKey)) {
+        repeatedFromPreviousPage += 1;
+      } else {
+        seenUrls.add(dedupeKey);
+        newUniqueOnPage += 1;
+      }
 
       const position = flattened.length + 1;
       flattened.push({
@@ -115,9 +122,11 @@ export function calculateOrganicRanking({
       }
     }
 
-    if (pageItems.length > 0 && newUniqueOnPage === 0) {
+    if (pageItems.length > 0 && inPageUrls.size > 0 && repeatedFromPreviousPage === inPageUrls.size && (page.pageNumber || 1) > 1) {
       hasIncompletePage = true;
       lastError = `Duplicate SERP page results detected on page ${page.pageNumber || "?"}.`;
+      // Remove the repeated page's slots because Google replayed the exact previous page
+      flattened.splice(flattened.length - inPageUrls.size, inPageUrls.size);
       break;
     }
 

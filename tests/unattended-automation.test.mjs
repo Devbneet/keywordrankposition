@@ -580,3 +580,116 @@ test("Complete 10-step unattended sequential loop executes end-to-end against lo
     await new Promise((resolve) => server.close(resolve));
   }
 });
+
+import { calculateOrganicRanking } from "../modules/ranking/ranking-calculator.js";
+import { RANKING_STATUSES } from "../modules/ranking/ranking-state.js";
+
+test("SERPTrack rendered DOM parser integration, genuine cross-page URLs vs replay, and 1/10-keyword queues", async () => {
+  const manifest = JSON.parse(fs.readFileSync(path.join(ROOT, "manifest.json"), "utf8"));
+  assert.deepEqual(manifest.content_scripts[0].js, ["content/serp-parser.js", "content/serp-reader.js"]);
+  const parserSrc = fs.readFileSync(path.join(ROOT, "content/serp-parser.js"), "utf8");
+  assert.match(parserSrc, /AI Overview/);
+  assert.match(parserSrc, /sitelinks/i);
+  assert.match(parserSrc, /seoquake/i);
+  assert.match(parserSrc, /getClientRects/);
+
+  const genuineCrossPage = calculateOrganicRanking({
+    pages: [
+      {
+        pageNumber: 1,
+        pageUrl: "https://www.google.com/search?q=osp+fiber+cable",
+        results: [
+          { title: "R1", url: "https://shared.example.org/guide" },
+          { title: "R2", url: "https://other1.example.org/" },
+        ],
+      },
+      {
+        pageNumber: 2,
+        pageUrl: "https://www.google.com/search?q=osp+fiber+cable&start=10",
+        results: [
+          { title: "R1 again", url: "https://shared.example.org/guide" },
+          { title: "Target", url: "https://tsrcomsupply.com/osp-fiber-cable" },
+        ],
+      },
+    ],
+    targetDomain: "tsrcomsupply.com",
+    requestedDepth: 50,
+  });
+  assert.equal(genuineCrossPage.status, RANKING_STATUSES.RANKED);
+  assert.equal(genuineCrossPage.position, 4);
+
+  const replayedPage = calculateOrganicRanking({
+    pages: [
+      {
+        pageNumber: 1,
+        pageUrl: "https://www.google.com/search?q=osp+fiber+cable",
+        results: [{ title: "R1", url: "https://other1.example.org/" }],
+      },
+      {
+        pageNumber: 2,
+        pageUrl: "https://www.google.com/search?q=osp+fiber+cable&start=10",
+        results: [{ title: "R1", url: "https://other1.example.org/" }],
+      },
+    ],
+    targetDomain: "tsrcomsupply.com",
+    requestedDepth: 50,
+  });
+  assert.equal(replayedPage.status, RANKING_STATUSES.INCOMPLETE_SEARCH);
+  assert.match(replayedPage.errorDetails, /Duplicate SERP page/i);
+
+  const chromeApi = createLocalServerChrome({ baseUrl: "http://127.0.0.1:4999" });
+  const storageClient = createStorageClient(chromeApi.storage.local);
+  chromeApi.tabs.sendMessage = async (tabId, msg) => {
+    if (msg?.type !== "DM_READ_SERP_PAGE") return null;
+    const tab = await chromeApi.tabs.get(tabId);
+    return {
+      ok: true,
+      readyState: "complete",
+      pageUrl: tab.url,
+      html: `<div id="search"><div class="MjjYud"></div></div><div id="Wprf1b">Denver, Colorado - From your device</div>`,
+      renderedResults: [
+        { position: 1, title: "Other", url: "https://other.example.org/" },
+        { position: 2, title: "TSR ComSupply", url: "https://tsrcomsupply.com/" },
+      ],
+      nextPageUrl: null,
+    };
+  };
+
+  const runner = createSequentialAssistedRunner({
+    chromeApi,
+    storageClient,
+    fetchImpl: async (url) => {
+      if (String(url).endsWith("/auth-status")) {
+        return { ok: true, status: 200, async json() { return { authorized: true }; } };
+      }
+      return { ok: false, status: 404 };
+    },
+  });
+
+  await runner.startSession({
+    targetDomain: "tsrcomsupply.com",
+    intendedLocation: "Denver, Colorado, United States",
+    unattended: true,
+    autoStart: true,
+    searchProviderAuth: { provider: "local_mock_search_provider", searchBaseUrl: "http://127.0.0.1:4999" },
+    keywords: [{ keyword: "osp fiber cable" }],
+  });
+  const res1 = await runner.runUnattendedLoop();
+  assert.equal(res1.ok, true);
+  assert.equal(res1.completed, true);
+  assert.equal(res1.session.queue[0].position, 2);
+
+  const kw10 = Array.from({ length: 10 }, (_, i) => ({ keyword: `osp fiber cable ${i + 1}` }));
+  await runner.startSession({
+    targetDomain: "tsrcomsupply.com",
+    intendedLocation: "Denver, Colorado, United States",
+    unattended: true,
+    autoStart: true,
+    searchProviderAuth: { provider: "local_mock_search_provider", searchBaseUrl: "http://127.0.0.1:4999" },
+    keywords: kw10,
+  });
+  const res10 = await runner.runUnattendedLoop();
+  assert.equal(res10.ok, true);
+  assert.equal(res10.completed, true);
+  assert.equal(res10.session.queue.length, 10);
+});

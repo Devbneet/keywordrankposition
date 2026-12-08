@@ -38,7 +38,7 @@
         "https://www.google.com/sorry/*",
         "https://consent.google.com/*"
       ],
-      "js": ["content/serp-reader.js"],
+      "js": ["content/serp-parser.js", "content/serp-reader.js"],
       "run_at": "document_idle"
     }
   ],

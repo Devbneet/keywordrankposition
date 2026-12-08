@@ -41,6 +41,7 @@ const progressCountsEl = document.getElementById("sp-progress-counts");
 const progressPctEl = document.getElementById("sp-progress-pct");
 const progressFillEl = document.getElementById("sp-progress-fill");
 const curKwEl = document.getElementById("sp-cur-kw");
+const lastKwEl = document.getElementById("sp-last-kw");
 const curRankEl = document.getElementById("sp-cur-rank");
 const curUrlEl = document.getElementById("sp-cur-url");
 const sheetStatusEl = document.getElementById("sp-sheet-status");
@@ -241,6 +242,7 @@ function renderSession(session) {
     progressPctEl.textContent = "0%";
     progressFillEl.style.width = "0%";
     curKwEl.textContent = "-";
+    if (lastKwEl) lastKwEl.textContent = "-";
     curRankEl.textContent = "-";
     curUrlEl.textContent = "-";
     sheetStatusEl.textContent = "-";
@@ -262,22 +264,29 @@ function renderSession(session) {
   ).length;
   const pct = total > 0 ? Math.round((completed / total) * 100) : 0;
   const curTask = queue[session.currentIndex] || null;
-  const displayResult =
-    typeof session.currentPosition === "number"
-      ? { position: session.currentPosition, rankingUrl: session.currentRankingUrl, status: curTask?.status }
-      : session.lastCompletedTask || null;
+  const lastTask = session.lastCompletedTask || null;
 
   progressCountsEl.textContent = `${completed} / ${total} keywords`;
   progressPctEl.textContent = `${pct}%`;
   progressFillEl.style.width = `${pct}%`;
   curKwEl.textContent = curTask?.keyword || "-";
+  if (lastKwEl) {
+    lastKwEl.textContent = lastTask
+      ? `${lastTask.keyword} (${typeof lastTask.position === "number" ? `#${lastTask.position}` : lastTask.status === TASK_STATUSES.NOT_FOUND ? "NA" : "Skipped"})`
+      : "-";
+  }
   curRankEl.textContent =
-    typeof displayResult?.position === "number"
-      ? `#${displayResult.position}`
-      : displayResult?.status === TASK_STATUSES.NOT_FOUND
+    typeof session.currentPosition === "number"
+      ? `#${session.currentPosition}`
+      : curTask?.status === TASK_STATUSES.NOT_FOUND
         ? "NA"
-        : "-";
-  curUrlEl.textContent = displayResult?.rankingUrl || "-";
+        : typeof lastTask?.position === "number" && session.status === "Completed"
+          ? `#${lastTask.position}`
+          : "-";
+  curUrlEl.textContent =
+    session.currentRankingUrl ||
+    (session.status === "Completed" ? lastTask?.rankingUrl : null) ||
+    "-";
   sheetStatusEl.textContent = session.sheetUpdateStatus || "-";
   googleLocEl.textContent = session.googleDisplayedLocation
     ? `Google page location: ${session.googleDisplayedLocation}`

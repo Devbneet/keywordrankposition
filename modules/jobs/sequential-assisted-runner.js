@@ -529,6 +529,8 @@ export function createSequentialAssistedRunner({
           html: resp.html || "",
           pageUrl: resp.pageUrl || "",
           readyState: resp.readyState || "complete",
+          renderedResults: Array.isArray(resp.renderedResults) ? resp.renderedResults : null,
+          nextPageUrl: resp.nextPageUrl || null,
           navigationStartMs: resp.navigationStartMs ?? null,
         };
       } catch (err) {
@@ -1180,11 +1182,15 @@ export function createSequentialAssistedRunner({
       // Stage: Read existing permitted search page DOM via content script (no Chrome debugger)
       let pageHtml = "";
       let pageUrl = candidatePageUrl;
+      let renderedResults = null;
+      let renderedNextPageUrl = null;
       try {
         const readRes = await readSerpPageFromTab(session.tabId);
         await assertOperationStillValid(op, session.sessionId);
         pageHtml = readRes.html || "";
         pageUrl = readRes.pageUrl || pageUrl;
+        renderedResults = Array.isArray(readRes.renderedResults) ? readRes.renderedResults : null;
+        renderedNextPageUrl = readRes.nextPageUrl || null;
       } catch (err) {
         if (err?.isCancelledOp) throw err;
         await assertOperationStillValid(op, session.sessionId);
@@ -1234,7 +1240,18 @@ export function createSequentialAssistedRunner({
         return { ok: false, failedStage: DIAGNOSTIC_STAGES.PAGINATION_FAILED, diagnostics: session.lastDiagnostics, error: session.lastError, session };
       }
 
-      const parsed = parseGoogleSerpHtml({ html: pageHtml, pageUrl });
+      const htmlParsed = parseGoogleSerpHtml({ html: pageHtml, pageUrl });
+      const parsed =
+        !htmlParsed.blocked && renderedResults && renderedResults.length > 0
+          ? {
+              ...htmlParsed,
+              ok: true,
+              parsingError: null,
+              results: renderedResults,
+              nextPageUrl: renderedNextPageUrl || htmlParsed.nextPageUrl || null,
+              extractionSource: "rendered_dom",
+            }
+          : htmlParsed;
       if (parsed.blocked) {
         const cls = parsed.classification || SEARCH_PAGE_CLASSIFICATIONS.CONFIRMED_CAPTCHA;
         const isConfirmedRestriction =

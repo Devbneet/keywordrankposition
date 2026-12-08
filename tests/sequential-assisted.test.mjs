@@ -113,7 +113,8 @@ test("Sequential Assisted Workflow: processes 1 keyword at a time on 1 tab, stop
   assert.equal(p2.ok, true);
   assert.equal(p2.keywordFinished, true);
   assert.equal(p2.session.status, ASSISTED_STATES.TARGET_FOUND);
-  assert.equal(p2.session.currentPosition, 20);
+  // Page 2 fixture includes 1 URL that also appeared on Page 1; genuine cross-page ranking slots are preserved (10 + 11 = 21)
+  assert.equal(p2.session.currentPosition, 21);
   assert.equal(p2.session.currentRankingUrl, "https://www.pos20.example.com/sydney-seo");
   assert.equal(p2.session.queue[0].status, TASK_STATUSES.RANKED);
 
