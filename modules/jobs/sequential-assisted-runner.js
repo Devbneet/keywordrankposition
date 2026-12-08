@@ -1242,7 +1242,7 @@ export function createSequentialAssistedRunner({
 
       const htmlParsed = parseGoogleSerpHtml({ html: pageHtml, pageUrl });
       const parsed =
-        !htmlParsed.blocked && renderedResults && renderedResults.length > 0
+        !htmlParsed.blocked && renderedResults !== null
           ? {
               ...htmlParsed,
               ok: true,
@@ -1473,10 +1473,23 @@ export function createSequentialAssistedRunner({
           if (!bkpRes?.ok) {
             currentTask.sheetUpdateStatus = `Sandbox backup failed: ${bkpRes?.error || "Unknown error"}`;
             session.sheetUpdateStatus = currentTask.sheetUpdateStatus;
+            session.status = ASSISTED_STATES.PAUSED;
+            session.executionState = EXECUTION_STATES.PAUSED;
+            session.failedStage = DIAGNOSTIC_STAGES.SHEET_UPDATE_FAILED;
+            session.lastError = `[Stage: ${DIAGNOSTIC_STAGES.SHEET_UPDATE_FAILED}] ${currentTask.sheetUpdateStatus}`;
+            session.updatedAt = new Date().toISOString();
+            await saveSession(session);
+            return {
+              ok: false,
+              failedStage: DIAGNOSTIC_STAGES.SHEET_UPDATE_FAILED,
+              error: session.lastError,
+              session,
+            };
           } else {
             inFlightSheetWrite = true;
+            let execRes;
             try {
-              const execRes = await withTimeout(
+              execRes = await withTimeout(
                 sheetUpdater.executeApprovedUpdate({
                   clientId: session.clientId,
                   locationId: session.locationId,
@@ -1503,6 +1516,20 @@ export function createSequentialAssistedRunner({
               session.sheetUpdateStatus = currentTask.sheetUpdateStatus;
             } finally {
               inFlightSheetWrite = false;
+            }
+            if (!execRes?.ok) {
+              session.status = ASSISTED_STATES.PAUSED;
+              session.executionState = EXECUTION_STATES.PAUSED;
+              session.failedStage = DIAGNOSTIC_STAGES.SHEET_UPDATE_FAILED;
+              session.lastError = `[Stage: ${DIAGNOSTIC_STAGES.SHEET_UPDATE_FAILED}] ${currentTask.sheetUpdateStatus}`;
+              session.updatedAt = new Date().toISOString();
+              await saveSession(session);
+              return {
+                ok: false,
+                failedStage: DIAGNOSTIC_STAGES.SHEET_UPDATE_FAILED,
+                error: session.lastError,
+                session,
+              };
             }
           }
         }
@@ -1898,7 +1925,12 @@ export function createSequentialAssistedRunner({
 
   async function handleTabNavigationComplete({ tabId, url } = {}) {
     const session = await loadSession().catch(() => null);
-    if (!session || session.tabId !== tabId || session.status !== ASSISTED_STATES.AWAITING_USER_SEARCH) {
+    if (
+      !session ||
+      session.controllerMode === "loop" ||
+      session.tabId !== tabId ||
+      session.status !== ASSISTED_STATES.AWAITING_USER_SEARCH
+    ) {
       return { ok: true, ignored: true };
     }
     const info = classifyGoogleTabUrl(url || "", {
@@ -1906,7 +1938,9 @@ export function createSequentialAssistedRunner({
     });
     if (!info.eligible) {
       session.status = ASSISTED_STATES.PAUSED;
-      session.lastError = `Tracked Google tab navigated to an unrelated page (${url || "unknown"}). Return to Google Search or select a Google tab and click Resume.`;
+      session.executionState = EXECUTION_STATES.PAUSED;
+      session.failedStage = DIAGNOSTIC_STAGES.TAB_NAVIGATION_FAILED;
+      session.lastError = `Tracked search tab navigated to an unrelated page (${url || "unknown"}). Return to search or click Resume.`;
       session.tabUrl = url || session.tabUrl;
       session.updatedAt = new Date().toISOString();
       await saveSession(session);
@@ -1925,7 +1959,7 @@ export function createSequentialAssistedRunner({
       const urlQ = normalizeSearchQueryText(info.parsed?.searchParams.get("q"));
       const targetQ = normalizeSearchQueryText(currentTask.keyword);
       if (urlQ && urlQ !== targetQ) {
-        session.manualInstruction = `Tab #${tabId} is showing '${urlQ}'. Click 'Search Current Keyword' to search '${currentTask.keyword}'.`;
+        session.manualInstruction = `Tab #${tabId} is showing '${urlQ}' instead of '${currentTask.keyword}'.`;
         await saveSession(session);
         return { ok: true, queryMismatch: true, session };
       }
@@ -1951,7 +1985,7 @@ export function createSequentialAssistedRunner({
     return inspectRes;
   }
 
-  async function runUnattendedLoop({ maxSteps = 200 } = {}) {
+  async function runUnattendedLoop() {
     let session = await loadSession();
     if (!session) {
       return { ok: false, error: "No active sequential session." };
@@ -1967,57 +2001,70 @@ export function createSequentialAssistedRunner({
       };
     }
 
+    session.controllerMode = "loop";
+    await saveSession(session);
+
     let steps = 0;
-    while (steps < maxSteps) {
-      steps += 1;
-      session = await loadSession();
-      if (
-        !session ||
-        session.status === ASSISTED_STATES.COMPLETED ||
-        session.status === ASSISTED_STATES.STOPPED
-      ) {
-        return { ok: true, completed: session?.status === ASSISTED_STATES.COMPLETED, steps, session };
-      }
-      if (
-        session.status === ASSISTED_STATES.PAUSED ||
-        session.status === ASSISTED_STATES.CAPTCHA_PAUSED ||
-        session.status === ASSISTED_STATES.RECOVERY_REQUIRED
-      ) {
-        return { ok: false, paused: true, steps, error: session.lastError, session };
-      }
+    try {
+      while (true) {
+        steps += 1;
+        session = await loadSession();
+        if (
+          !session ||
+          session.status === ASSISTED_STATES.COMPLETED ||
+          session.status === ASSISTED_STATES.STOPPED
+        ) {
+          return { ok: true, completed: session?.status === ASSISTED_STATES.COMPLETED, steps, session };
+        }
+        if (
+          session.status === ASSISTED_STATES.PAUSED ||
+          session.status === ASSISTED_STATES.CAPTCHA_PAUSED ||
+          session.status === ASSISTED_STATES.RECOVERY_REQUIRED
+        ) {
+          return { ok: false, paused: true, steps, error: session.lastError, session };
+        }
 
-      if ((session.accumulatedPages || []).length === 0) {
-        const openRes = await openKeywordSearch({ userInitiated: false });
-        if (!openRes?.ok) {
-          return { ok: false, steps, ...openRes };
+        if ((session.accumulatedPages || []).length === 0) {
+          const openRes = await openKeywordSearch({ userInitiated: false });
+          if (!openRes?.ok) {
+            return { ok: false, steps, ...openRes };
+          }
+        }
+
+        const stepRes = await inspectCurrentTabPage({
+          autoAdvance: true,
+          dedupeNavigation: true,
+          autoExecuteSandbox: Boolean(session.autoApproveSandboxUpdates),
+        });
+        if (!stepRes?.ok) {
+          return { ok: false, steps, ...stepRes };
+        }
+        if (stepRes.deduplicated) {
+          return {
+            ok: false,
+            failedStage: DIAGNOSTIC_STAGES.PAGINATION_FAILED,
+            error: "Loop aborted: duplicate page state detected without progress.",
+            steps,
+            session: stepRes.session,
+          };
+        }
+        if (stepRes.session?.status === ASSISTED_STATES.COMPLETED) {
+          return { ok: true, completed: true, steps, session: stepRes.session };
+        }
+        if (stepRes.needsNextPage && stepRes.nextPageUrl) {
+          const nextPageRes = await openNextPageSearch();
+          if (!nextPageRes?.ok) {
+            return { ok: false, steps, ...nextPageRes };
+          }
         }
       }
-
-      const stepRes = await inspectCurrentTabPage({
-        autoAdvance: true,
-        autoExecuteSandbox: Boolean(session.autoApproveSandboxUpdates),
-      });
-      if (!stepRes?.ok) {
-        return { ok: false, steps, ...stepRes };
-      }
-      if (stepRes.session?.status === ASSISTED_STATES.COMPLETED) {
-        return { ok: true, completed: true, steps, session: stepRes.session };
-      }
-      if (stepRes.needsNextPage && stepRes.nextPageUrl) {
-        const nextPageRes = await openNextPageSearch();
-        if (!nextPageRes?.ok) {
-          return { ok: false, steps, ...nextPageRes };
-        }
+    } finally {
+      const latest = await loadSession().catch(() => null);
+      if (latest && latest.controllerMode === "loop") {
+        latest.controllerMode = "event_driven";
+        await saveSession(latest).catch(() => {});
       }
     }
-
-    const finalSession = await loadSession();
-    return {
-      ok: false,
-      error: `Unattended loop reached maxSteps (${maxSteps}) before completing queue.`,
-      steps,
-      session: finalSession,
-    };
   }
 
   async function handleTabRemoved({ tabId } = {}) {

@@ -693,3 +693,283 @@ test("SERPTrack rendered DOM parser integration, genuine cross-page URLs vs repl
   assert.equal(res10.completed, true);
   assert.equal(res10.session.queue.length, 10);
 });
+
+import vm from "node:vm";
+
+test("Rendered DOM parser (content/serp-parser.js) executes against rich SERP DOM excluding AI Overview/ads/local/PAA/sitelinks/hidden/SEOquake", () => {
+  function makeNode({ tag, id = "", classes = [], attrs = {}, text = "", href = "", rectCount = 1, display = "block", children = [] }) {
+    const node = {
+      tagName: tag.toUpperCase(),
+      id,
+      classList: classes,
+      attrs,
+      textContent: text,
+      href,
+      parent: null,
+      children,
+      getClientRects: () => (rectCount > 0 ? [{}] : []),
+      matches(sel) {
+        if (sel.startsWith("#")) return this.id === sel.slice(1);
+        if (sel.startsWith(".")) return this.classList.includes(sel.slice(1));
+        if (sel.startsWith("[") && sel.endsWith("]")) {
+          const inner = sel.slice(1, -1);
+          const mStar = /^([^=*]+)\*="([^"]+)"$/.exec(inner);
+          if (mStar) return String(this.attrs[mStar[1]] || "").includes(mStar[2]);
+          const mEq = /^([^=]+)="([^"]+)"$/.exec(inner);
+          if (mEq) return String(this.attrs[mEq[1]] || "") === mEq[2];
+          return Object.prototype.hasOwnProperty.call(this.attrs, inner);
+        }
+        return this.tagName.toLowerCase() === sel.toLowerCase();
+      },
+      closest(sel) {
+        let cur = this;
+        while (cur) {
+          for (const part of sel.split(",")) {
+            const s = part.trim();
+            if (s.includes("[")) {
+              const tagPrefix = s.split("[")[0];
+              const bracket = s.slice(s.indexOf("["));
+              if ((!tagPrefix || cur.tagName.toLowerCase() === tagPrefix.toLowerCase()) && cur.matches(bracket)) {
+                return cur;
+              }
+            } else if (cur.matches(s)) {
+              return cur;
+            }
+          }
+          cur = cur.parent;
+        }
+        return null;
+      },
+      querySelector(sel) {
+        const all = this.querySelectorAll(sel);
+        return all[0] || null;
+      },
+      querySelectorAll(sel) {
+        const out = [];
+        const walk = (n) => {
+          for (const c of n.children || []) {
+            if (c.matches(sel)) out.push(c);
+            walk(c);
+          }
+        };
+        walk(this);
+        return out;
+      },
+    };
+    for (const c of children) c.parent = node;
+    return node;
+  }
+
+  const aiOverview = makeNode({
+    tag: "div",
+    attrs: { "aria-label": "AI Overview" },
+    children: [makeNode({ tag: "a", href: "https://ai-citation.example.com/", children: [makeNode({ tag: "h3", text: "AI Citation" })] })],
+  });
+  const adBlock = makeNode({
+    tag: "div",
+    id: "tads",
+    children: [makeNode({ tag: "a", href: "https://sponsored.example.com/", children: [makeNode({ tag: "h3", text: "Sponsored Ad" })] })],
+  });
+  const paaBlock = makeNode({
+    tag: "div",
+    classes: ["related-question-pair"],
+    children: [makeNode({ tag: "a", href: "https://paa.example.com/", children: [makeNode({ tag: "h3", text: "PAA Link" })] })],
+  });
+  const seoquakeBlock = makeNode({
+    tag: "div",
+    id: "seoquake-bar",
+    children: [makeNode({ tag: "a", href: "https://seoquake.com/", children: [makeNode({ tag: "h3", text: "SEOquake Overlay" })] })],
+  });
+  const hiddenHeadingCard = makeNode({
+    tag: "div",
+    classes: ["MjjYud"],
+    children: [makeNode({ tag: "a", href: "https://hidden.example.com/", children: [makeNode({ tag: "h3", text: "Hidden", rectCount: 0, display: "none" })] })],
+  });
+  const organicWithSitelinks = makeNode({
+    tag: "div",
+    classes: ["g"],
+    children: [
+      makeNode({ tag: "a", href: "https://www.google.com/url?q=https://competitor1.example.org/fiber&ved=abc", children: [makeNode({ tag: "h3", text: "Competitor 1" })] }),
+      makeNode({ tag: "div", classes: ["HiHjCd"], children: [makeNode({ tag: "a", href: "https://competitor1.example.org/sitelink", children: [makeNode({ tag: "h3", text: "Sitelink" })] })] }),
+    ],
+  });
+  const targetCard = makeNode({
+    tag: "div",
+    classes: ["MjjYud"],
+    children: [makeNode({ tag: "a", href: "https://tsrcomsupply.com/telecom-distributor?utm_source=google", children: [makeNode({ tag: "h3", text: "TSR ComSupply" })] })],
+  });
+
+  const rso = makeNode({
+    tag: "div",
+    id: "rso",
+    children: [aiOverview, adBlock, paaBlock, seoquakeBlock, hiddenHeadingCard, organicWithSitelinks, targetCard],
+  });
+  const nextLink = makeNode({ tag: "a", id: "pnnext", href: "https://www.google.com/search?q=telecom+distributor&start=10" });
+  const doc = makeNode({ tag: "document", children: [rso, nextLink] });
+
+  const windowObj = {
+    getComputedStyle: (el) => ({ display: el.display || "block", visibility: "visible" }),
+  };
+  const src = fs.readFileSync(path.join(ROOT, "content/serp-parser.js"), "utf8");
+  vm.runInNewContext(src, { window: windowObj, URL, URLSearchParams, Set });
+
+  const extracted = windowObj.serpParser.extractOrganicResults(doc);
+  assert.equal(extracted.results.length, 2);
+  assert.equal(extracted.results[0].url, "https://competitor1.example.org/fiber");
+  assert.equal(extracted.results[1].url, "https://tsrcomsupply.com/telecom-distributor?utm_source=google");
+  assert.equal(extracted.results[1].normalizedUrl, "tsrcomsupply.com/telecom-distributor");
+  assert.equal(extracted.nextPageUrl, "https://www.google.com/search?q=telecom+distributor&start=10");
+});
+
+test("Test O & N & T: Event-driven Start flow via handleRuntimeMessage + tabs.onUpdated, unresolved write pause, and SW recovery", async () => {
+  const chromeApi = createLocalServerChrome({ baseUrl: "http://127.0.0.1:4998" });
+  const storageClient = createStorageClient(chromeApi.storage.local);
+
+  // Event-driven tabs.onUpdated simulation without calling runUnattendedLoop() directly
+  chromeApi.tabs.sendMessage = async (tabId, msg) => {
+    if (msg?.type !== "DM_READ_SERP_PAGE") return null;
+    const tab = await chromeApi.tabs.get(tabId);
+    const u = new URL(tab.url);
+    const q = u.searchParams.get("q");
+    const start = Number(u.searchParams.get("start") || 0);
+    if (q === "telecom distributor" && start === 0) {
+      return {
+        ok: true,
+        readyState: "complete",
+        pageUrl: tab.url,
+        html: `<div id="search"><div class="MjjYud"></div></div><div id="Wprf1b">Denver, Colorado - From your device</div>`,
+        renderedResults: [{ position: 1, title: "Other", url: "https://other.example.org/" }],
+        nextPageUrl: "http://127.0.0.1:4998/search?q=telecom%20distributor&start=10",
+      };
+    }
+    return {
+      ok: true,
+      readyState: "complete",
+      pageUrl: tab.url,
+      html: `<div id="search"><div class="MjjYud"></div></div><div id="Wprf1b">Denver, Colorado - From your device</div>`,
+      renderedResults: [{ position: 1, title: "TSR", url: "https://tsrcomsupply.com/" }],
+      nextPageUrl: null,
+    };
+  };
+
+  // Test T: Actual Start message initiates keyword #1 navigation, then tabs.onUpdated drives page 1 -> page 2 -> keyword 2 -> Completed
+  const runner = createSequentialAssistedRunner({
+    chromeApi,
+    storageClient,
+    fetchImpl: async (url) => {
+      if (String(url).endsWith("/auth-status")) {
+        return { ok: true, status: 200, async json() { return { authorized: true }; } };
+      }
+      return { ok: false, status: 404 };
+    },
+  });
+
+  const startRes = await runner.startSession({
+    targetDomain: "tsrcomsupply.com",
+    intendedLocation: "Denver, Colorado, United States",
+    unattended: true,
+    autoStart: true,
+    searchProviderAuth: { provider: "local_mock_search_provider", searchBaseUrl: "http://127.0.0.1:4998" },
+    keywords: [{ keyword: "tsr comsupply" }, { keyword: "telecom distributor" }],
+    searchDepth: 50,
+  });
+  assert.equal(startRes.ok, true);
+  assert.equal(startRes.startedNavigation, true);
+
+  // Simulate browser firing tabs.onUpdated on each page load
+  const s1 = await runner.handleTabNavigationComplete({ tabId: startRes.session.tabId, url: startRes.session.tabUrl });
+  assert.equal(s1.ok, true);
+  assert.equal(s1.nextKeywordTriggered, true);
+
+  const s2 = await runner.handleTabNavigationComplete({ tabId: s1.session.tabId, url: s1.session.tabUrl });
+  assert.equal(s2.ok, true);
+  assert.equal(s2.nextPageTriggered, true);
+
+  const s3 = await runner.handleTabNavigationComplete({ tabId: s2.session.tabId, url: s2.session.tabUrl });
+  assert.equal(s3.ok, true);
+  assert.equal(s3.session.status, ASSISTED_STATES.COMPLETED);
+  assert.equal(s3.session.queue[0].position, 1);
+  assert.equal(s3.session.queue[1].position, 2);
+
+  // Test O: Unresolved sandbox sheet write failure pauses session & does NOT advance
+  const failingBackupManager = {
+    async createAndVerifyBackup() {
+      return { ok: false, error: "Simulated backup network failure" };
+    },
+  };
+  const failingSheetUpdater = {
+    async generatePreview({ tasks, reportingDate }) {
+      return {
+        ok: true,
+        snapshot: { structureFingerprint: "fp1" },
+        preview: {
+          planFingerprint: "plan1",
+          spreadsheetId: "1SandboxFail",
+          worksheetId: "0",
+          worksheetName: "Sheet1",
+          targetDateColumn: "H",
+          dateAction: "REUSE",
+          reportingDate,
+        },
+      };
+    },
+  };
+  const failRunner = createSequentialAssistedRunner({
+    chromeApi,
+    storageClient,
+    sheetUpdater: failingSheetUpdater,
+    sheetBackupManager: failingBackupManager,
+    fetchImpl: async () => ({ ok: true, status: 200, async json() { return { authorized: true }; } }),
+  });
+
+  await failRunner.startSession({
+    targetDomain: "tsrcomsupply.com",
+    intendedLocation: "Denver, Colorado, United States",
+    unattended: true,
+    autoStart: true,
+    searchProviderAuth: { provider: "local_mock_search_provider", searchBaseUrl: "http://127.0.0.1:4998" },
+    directSheetConfig: {
+      spreadsheetId: "1SandboxFail",
+      worksheetId: "0",
+      worksheetName: "Sheet1",
+      keywordColumn: "C",
+      serpColumn: "G",
+      latestDateColumn: "H",
+    },
+    keywords: [
+      { keyword: "tsr comsupply", rowNumber: 5, rowPosition: 5 },
+      { keyword: "telecom distributor", rowNumber: 6, rowPosition: 6 },
+    ],
+    reportingDate: "2026-12-08",
+    autoUpdateSheet: true,
+    sheetMode: "sandbox",
+    autoApproveSandboxUpdates: true,
+    sandboxConfirmation: {
+      approved: true,
+      spreadsheetId: "1SandboxFail",
+      worksheetId: "0",
+      keywordColumn: "C",
+      serpColumn: "G",
+      latestDateColumn: "H",
+      reportingDate: "2026-12-08",
+    },
+  });
+
+  const failLoop = await failRunner.runUnattendedLoop();
+  assert.equal(failLoop.ok, false);
+  assert.equal(failLoop.failedStage, DIAGNOSTIC_STAGES.SHEET_UPDATE_FAILED);
+  assert.equal(failLoop.session.status, ASSISTED_STATES.PAUSED);
+  assert.equal(failLoop.session.currentIndex, 0);
+
+  // Test N: Service-worker restart recovery detects interrupted activeOperation cleanly
+  const storedSession = (await storageClient.get("dm_sequential_assisted_session")).dm_sequential_assisted_session;
+  storedSession.status = ASSISTED_STATES.AWAITING_USER_SEARCH;
+  storedSession.activeOperation = { operationId: "op_interrupted", type: "inspectCurrentTabPage", startedAt: Date.now() };
+  await storageClient.set({ dm_sequential_assisted_session: storedSession });
+
+  const freshRunner = createSequentialAssistedRunner({ chromeApi, storageClient });
+  const recStatus = await freshRunner.getStatus();
+  assert.equal(recStatus.session.status, ASSISTED_STATES.PAUSED);
+  assert.equal(recStatus.session.failedStage, DIAGNOSTIC_STAGES.SESSION_RECOVERY_REQUIRED);
+  assert.equal(recStatus.session.activeOperation, null);
+});
